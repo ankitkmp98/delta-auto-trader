@@ -54,7 +54,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 2.0;
+    static final double  FIXED_SL_PERCENT = 5.0;
     static final double  FIXED_TP_PERCENT = 10.0;
 
     // =========================================================================
@@ -86,15 +86,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
     static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = true;    // hard target: close ALL when NET portfolio profit >= target
-    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 4.0;     // 3.0 / 4.0 / 5.0 ...
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 3.0;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
-    static final boolean PORTFOLIO_BREAKEVEN_ENABLED         = true;
-    static final double  PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT = 2.0; // net profit (% of basis) that activates portfolio protection
+    static final boolean PORTFOLIO_BREAKEVEN_ENABLED         = false;
+    static final double  PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT = 5.0; // net profit (% of basis) that activates portfolio protection
     static final double  PORTFOLIO_BREAKEVEN_LOCK_PERCENT    = 0.5; // protected net profit floor (% of basis) once activated. 0 = true breakeven after costs
 
-    static final boolean PORTFOLIO_TRAILING_ENABLED            = true;
+    static final boolean PORTFOLIO_TRAILING_ENABLED            = false;
     static final double  PORTFOLIO_TRAILING_ACTIVATION_PERCENT = 6.0;  // trailing starts when the peak net profit reaches this (% of basis)
     static final double  PORTFOLIO_TRAILING_GIVEBACK_PERCENT   = 20.0; // allowed giveback = this % OF THE PEAK profit: floor = max(lock, peak - peak*giveback)
     static final long    PORTFOLIO_TRAILING_CHECK_INTERVAL_MS  = 5_000L; // the portfolio pass runs every min(CHECK, TRAILING_CHECK) ms
