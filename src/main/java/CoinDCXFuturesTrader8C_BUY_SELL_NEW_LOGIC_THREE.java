@@ -101,7 +101,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     static final boolean PORTFOLIO_MAX_LOSS_ENABLED            = false;
     static final double  PORTFOLIO_MAX_LOSS_PERCENT            = 10.0;  // close ALL + pause entries when net loss reaches this (% of basis)
-    static final int     PORTFOLIO_MAX_OPEN_POSITIONS          = 5;    // no new entry above this many open positions (<= 0 disables)
+    static final int     PORTFOLIO_MAX_OPEN_POSITIONS          = 10;    // no new entry above this many open positions (<= 0 disables)
 
     static final long    PORTFOLIO_REENTRY_PAUSE_MS      = 0L; //30_000L;      // cooldown after a successful close-all
     static final long    PORTFOLIO_RISK_PAUSE_MS         = 15L * 60_000L; // entry pause after a PORTFOLIO_RISK_LIMIT exit
@@ -235,7 +235,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // 4H colour rule. true  = literal specification: SHORT needs 4H Supertrend GREEN, LONG needs 4H Supertrend RED.
     //                  false = conventional trend: SHORT needs 4H RED, LONG needs 4H GREEN.
     // (the 1H Supertrend is ALWAYS opposite to the trade side: SHORT = 1H GREEN line below price, LONG = 1H RED line above price)
-    static final boolean ST4H_COLOUR_LITERAL = true;
+    static final boolean ST4H_COLOUR_LITERAL = false;
 
     static final int    ATR_PERIOD_1H        = 14;
     // 1H developing Marubozu candle
