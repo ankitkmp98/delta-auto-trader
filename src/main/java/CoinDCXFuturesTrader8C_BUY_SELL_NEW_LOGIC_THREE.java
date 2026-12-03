@@ -58,7 +58,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 1.5;
+    static final double  FIXED_SL_PERCENT = 0.6;
     static final double  FIXED_TP_PERCENT = 10.0;
 
     // =========================================================================
@@ -262,11 +262,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean TF_1M_ENABLED  = false;
     static final boolean TF_3M_ENABLED  = false;
     static final boolean TF_5M_ENABLED  = false;
-    static final boolean TF_15M_ENABLED = true;
+    static final boolean TF_15M_ENABLED = false;
     static final boolean TF_30M_ENABLED = false;
     static final boolean TF_1H_ENABLED  = true;
-    static final boolean TF_2H_ENABLED  = true;
-    static final boolean TF_3H_ENABLED  = false;
+    static final boolean TF_2H_ENABLED  = false;
+    static final boolean TF_3H_ENABLED  = true;
     static final boolean TF_4H_ENABLED  = false;
 
     static final String  SETUP_TF = "1H";
