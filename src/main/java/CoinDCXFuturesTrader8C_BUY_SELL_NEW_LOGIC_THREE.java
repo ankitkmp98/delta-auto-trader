@@ -72,8 +72,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
     static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
-    static final double  TRAIL_ACTIVATION_PERCENT = 10.01;     // trailing starts after price moves this % in profit
-    static final double  TRAIL_STEP_PERCENT       = 0.01;     // SL/TP are moved only when price advanced this % beyond the last trail point
+    static final double  TRAIL_ACTIVATION_PERCENT = 3.0;     // trailing starts after price moves this % in profit
+    static final double  TRAIL_STEP_PERCENT       = 0.1;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 5_000L; // how often open positions are checked for trailing
     static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
     static final long    TRAIL_VERIFY_DELAY_MS    = 800;  // wait before reading the position back after an update
@@ -148,7 +148,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Capital configuration (unchanged except leverage)
     // =========================================================================
     private static final double FIXED_MARGIN = 800.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 5;        // was 6
+    private static final int    LEVERAGE     = 8;        // was 6
     static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
@@ -262,12 +262,12 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean TF_1M_ENABLED  = false;
     static final boolean TF_3M_ENABLED  = false;
     static final boolean TF_5M_ENABLED  = false;
-    static final boolean TF_15M_ENABLED = true;
-    static final boolean TF_30M_ENABLED = true;
+    static final boolean TF_15M_ENABLED = false;
+    static final boolean TF_30M_ENABLED = false;
     static final boolean TF_1H_ENABLED  = true;
-    static final boolean TF_2H_ENABLED  = true;
+    static final boolean TF_2H_ENABLED  = false;
     static final boolean TF_3H_ENABLED  = false;
-    static final boolean TF_4H_ENABLED  = false;
+    static final boolean TF_4H_ENABLED  = true;
 
     static final String  SETUP_TF = "1H";
 
@@ -4458,6 +4458,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
 }
+
 
 
 
