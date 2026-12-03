@@ -260,7 +260,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   DEFAULT (1H + 4H on, everything else off, SETUP_TF = 1H) = EXACTLY the behaviour before this change.
     // =========================================================================
     static final boolean TF_1M_ENABLED  = false;
-    static final boolean TF_3M_ENABLED  = true;
+    static final boolean TF_3M_ENABLED  = false;
     static final boolean TF_5M_ENABLED  = true;
     static final boolean TF_15M_ENABLED = true;
     static final boolean TF_30M_ENABLED = false;
