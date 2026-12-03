@@ -58,8 +58,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 3.0;
-    static final double  FIXED_TP_PERCENT = 3.0;
+    static final double  FIXED_SL_PERCENT = 0.3;
+    static final double  FIXED_TP_PERCENT = 10.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
@@ -72,7 +72,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
     static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
-    static final double  TRAIL_ACTIVATION_PERCENT = 3.0;     // trailing starts after price moves this % in profit
+    static final double  TRAIL_ACTIVATION_PERCENT = 0.01;     // trailing starts after price moves this % in profit
     static final double  TRAIL_STEP_PERCENT       = 0.1;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 5_000L; // how often open positions are checked for trailing
     static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
@@ -90,7 +90,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
     static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = true;    // hard target: close ALL when NET portfolio profit >= target
-    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 5.0;     // 3.0 / 4.0 / 5.0 ...
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 20.0;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
@@ -148,7 +148,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Capital configuration (unchanged except leverage)
     // =========================================================================
     private static final double FIXED_MARGIN = 800.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 8;        // was 6
+    private static final int    LEVERAGE     = 10;        // was 6
     static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
@@ -260,12 +260,12 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   DEFAULT (1H + 4H on, everything else off, SETUP_TF = 1H) = EXACTLY the behaviour before this change.
     // =========================================================================
     static final boolean TF_1M_ENABLED  = false;
-    static final boolean TF_3M_ENABLED  = true;
-    static final boolean TF_5M_ENABLED  = true;
+    static final boolean TF_3M_ENABLED  = false;
+    static final boolean TF_5M_ENABLED  = false;
     static final boolean TF_15M_ENABLED = true;
     static final boolean TF_30M_ENABLED = false;
     static final boolean TF_1H_ENABLED  = true;
-    static final boolean TF_2H_ENABLED  = false;
+    static final boolean TF_2H_ENABLED  = true;
     static final boolean TF_3H_ENABLED  = false;
     static final boolean TF_4H_ENABLED  = false;
 
