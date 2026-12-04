@@ -11,53 +11,30 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 // =============================================================================
-// MULTI-TIMEFRAME COUNTER-TREND SUPERTREND STRATEGY (fixed SL / TP)
+// SCALPING STRATEGY — 15M trend / 5M setup / 1M entry
 //
-//   Supertrend(10, 3.0) is calculated ONLY from CLOSED candles on 1H, 2H, 3H, 4H.
-//   Higher-timeframe candles are built from CLOSED 5M candles (time-aligned, complete buckets only).
+//   15M TREND  : EMA50 vs EMA200 + Supertrend(10,3) + ADX14 >= 20
+//                -> LONG / SHORT / SKIP   (cached, refreshed once per 15M candle)
+//   BTC FILTER : altcoin LONG blocked if BTC 15M EMA/Supertrend is bearish (and v.v.)
+//   5M SETUP   : EMA9 vs EMA21, close vs EMA50, pullback to the EMA21 zone,
+//                RSI14 vs 50, volume >= 0.9 x SMA20  (evaluated once per closed 5M candle)
+//   1M ENTRY   : EMA9 vs EMA21, close vs EMA9, bullish/bearish candle that closes
+//                beyond the previous candle high/low, VWAP side, extension <= 1 ATR
 //
-//   LONG  (all must be true)                      SHORT (all must be true)
-//   1. 1H,2H,3H,4H Supertrend = RED (closed)      1. 1H,2H,3H,4H Supertrend = GREEN (closed)
-//   2. last CLOSED 1H candle  = GREEN             2. last CLOSED 1H candle  = RED
-//   3. last CLOSED 2H candle  = GREEN             3. last CLOSED 2H candle  = RED
-//   4. DEVELOPING 3H candle   = GREEN             4. DEVELOPING 3H candle   = RED
-//   5. DEVELOPING 4H candle   = GREEN             5. DEVELOPING 4H candle   = RED
-//   6. 15M EMA9 > EMA21 (closed 15M)              6. 15M EMA9 < EMA21 (closed 15M)
-//   7. last CLOSED 5M candle closes ABOVE the     7. last CLOSED 5M candle closes BELOW the
-//      previous confirmed swing high                 previous confirmed swing low
+//   SL = 1M swing low/high +/- 0.4 x ATR(5M)  (min 0.5 x ATR1M, max 1.5 x ATR5M)
+//   TP = fixed RR (1.2) from the ACTUAL fill price, set once.
+//   Breakeven / trailing exist but are OFF by default.
 //
-//   Developing candle colour = current price vs the actual open of that candle (provisional filter only,
-//   never used for Supertrend). It is re-checked right before the order is sent.
-//
-//   SL / TP = fixed % from the ACTUAL average filled entry price. Trailing is not part of this strategy.
-//   LIVE_TRADING_ENABLED is false by default -> PAPER mode (signals + simulated SL/TP results only).
-//
-// Run the offline logic tests with:  java -cp <classes>:<org.json jar> CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE --selftest
+// Only COMPLETED candles are used. CoinDCX native resolutions "1" and "5" only;
+// 15M is built by TIME-ALIGNED aggregation of 5M (complete buckets only).
 // =============================================================================
 public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
-
-    // =========================================================================
-    // Execution mode  (keep false until backtesting + paper trading are successful)
-    // =========================================================================
-    static final boolean LIVE_TRADING_ENABLED = true;
-
-    // =========================================================================
-    // Fixed SL / TP (percent of the actual average entry price)
-    // =========================================================================
-    static final double  FIXED_SL_PERCENT = 1.0;
-    static final double  FIXED_TP_PERCENT = 0.6;
-    static final boolean TRAILING_ENABLED = false;   // not implemented in this strategy version (warns if set to true)
 
     // =========================================================================
     // API configuration (unchanged)
@@ -73,10 +50,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     private static final int  TPSL_MAX_RETRIES    = 3;
     private static final long TPSL_RETRY_DELAY_MS = 2000L;
 
-    private static final int  CANCEL_MAX_RETRIES     = 3;
-    private static final long CANCEL_RETRY_DELAY_MS  = 1000L;
-    private static final long CANCEL_VERIFY_DELAY_MS = 1500L;
-
     private static final long TICK_CACHE_TTL_MS = 3_600_000L;
 
     private static final int MAX_OPEN_POSITIONS = 5;
@@ -85,69 +58,106 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     private static final long POSITION_ID_RETRY_DELAY_MS = 1500L;
 
     // =========================================================================
-    // Capital configuration (unchanged)
+    // Capital configuration
     // =========================================================================
-    private static final double FIXED_MARGIN = 800.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 5;
+    private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
+    private static final int    LEVERAGE     = 6;
+
+    // Optional risk-based sizing (OFF by default -> legacy fixed sizing is used).
+    // qty = RISK_PER_TRADE_INR / (SL distance * USDT/INR), capped by MAX_NOTIONAL_INR.
+    static final boolean USE_RISK_SIZING     = false;
+    static final double  RISK_PER_TRADE_INR  = 100.0;   // set your own value before enabling
+    static final double  MAX_NOTIONAL_INR    = 6000.0;
     static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
-    // Time constants / candle alignment
+    // Timeframes (minutes)
     // =========================================================================
-    static final long MIN_MS         = 60_000L;
-    static final long FIVE_MIN_MS    = 5 * MIN_MS;
-    static final long FIFTEEN_MIN_MS = 15 * MIN_MS;
-    static final long HOUR_MS        = 60 * MIN_MS;
-    // 1H/2H/3H/4H buckets are epoch(UTC)-aligned plus this offset. VERIFY against CoinDCX 3H/4H candles on the
-    // exchange chart before trusting the signals (change here if CoinDCX anchors its higher candles differently).
-    static final long HTF_ALIGN_OFFSET_MS = 0L;
+    static final int TF_TREND = 15;
+    static final int TF_SETUP = 5;
+    static final int TF_ENTRY = 1;
 
     // =========================================================================
     // Indicators
     // =========================================================================
+    static final int EMA_50  = 50;
+    static final int EMA_200 = 200;
+    static final int EMA_FAST = 9;
+    static final int EMA_SLOW = 21;
     static final int    ST_PERIOD     = 10;
     static final double ST_MULTIPLIER = 3.0;
-    static final int    EMA_FAST      = 9;
-    static final int    EMA_SLOW      = 21;
-    static final int    ATR_PERIOD_FOR_ST = ST_PERIOD;
+    static final int ATR_PERIOD = 14;
+    static final int ADX_PERIOD = 14;
+    static final int RSI_SETUP_PERIOD = 14;   // 5M
+    static final int RSI_ENTRY_PERIOD = 7;    // 1M (logged only, not a condition)
+
+    // =========================================================================
+    // Filters / flags (turn on/off one by one while testing)
+    // =========================================================================
+    static final double  ADX_MIN_TREND   = 20.0;  // 15M
+    static final boolean USE_BTC_FILTER  = true;
+    static final String  BTC_PAIR        = "B-BTC_USDT";
+    static final boolean USE_LIQUID_LIST = false;  // trade only the liquid symbols below
+    static final boolean USE_VOLUME_FILTER = false;
+    static final double  VOLUME_MULT     = 0.9;   // volume >= 0.9 x SMA20 ("around average or higher")
+    static final int     VOLUME_SMA_PERIOD = 20;
+    static final boolean USE_VWAP_FILTER = false;
+    static final int     VWAP_MIN_MINUTES_SINCE_UTC_MIDNIGHT = 30; // VWAP skipped right after 00:00 UTC
+
+    // =========================================================================
+    // 5M setup / 1M entry parameters
+    // =========================================================================
+    static final int    SETUP_PULLBACK_BARS  = 4;     // last N closed 5M candles checked for the EMA21 pullback
+    static final double SETUP_PULLBACK_ZONE_ATR = 0.25; // "near EMA21" = within 0.25 ATR(5M) of it
+    static final double MAX_EMA_EXTENSION_ATR = 1.0;  // 1M close vs EMA9, in ATR(1M)
 
     // =========================================================================
     // Data fetching
     // =========================================================================
     // Max candles per request is NOT verified for CoinDCX; bigger requests are split into pages.
-    static final int  MAX_BARS_PER_CALL = 500;
-    static final long MIN_REQUEST_GAP_MS = 60L;
+    static final int  MAX_BARS_PER_CALL   = 500;
+    static final long MIN_REQUEST_GAP_MS  = 60L;
 
-    static final int HTF_ST_BARS        = 50;                       // closed candles per HTF used for Supertrend (more = closer to a chart)
-    static final int HTF_MIN_BARS       = 30;                       // minimum closed candles per HTF
-    static final int HTF_FETCH_5M_BARS  = HTF_ST_BARS * 48 + 52;    // 4H = 48 x 5M
-    static final int HTF_REFRESH_THREADS = 4;
-    static final long HTF_REFRESH_DELAY_MS = 20_000L;               // refresh this long after each 1H boundary
-    static final int HTF_REFRESH_RETRIES = 3;
-    static final long HTF_RETRY_SLEEP_MS = 4_000L;
-
-    static final int ENTRY_FETCH_5M     = 260;                      // 5M candles fetched per shortlisted symbol (>= 4H + 15M EMA warm-up)
-    static final int ENTRY_MIN_BARS_5M  = 120;
-    static final int EMA15_MIN_BARS     = 40;
+    static final int TREND_BARS_15M     = 240;  // EMA200 + warm-up (= ~725 5M candles, 2 pages)
+    static final int SETUP_FETCH_5M     = 160;
+    static final int SETUP_MIN_BARS_5M  = 80;
+    static final int ENTRY_FETCH_1M     = 60;
+    static final int ENTRY_MIN_BARS_1M  = 40;
 
     // =========================================================================
-    // 5M breakout
+    // SL / TP
     // =========================================================================
-    static final int SWING_PIVOT_BARS   = 3;    // a swing high/low needs this many lower highs / higher lows on each side
-    static final int SWING_LOOKBACK_5M  = 60;   // how far back the previous confirmed swing may be
+    static final int    SWING_LOOKBACK_1M   = 12;
+    static final double SL_ATR5_BUFFER      = 0.40;  // buffer = 0.4 x ATR(5M)
+    static final double MIN_SL_ATR1         = 0.5;   // SL at least 0.5 x ATR(1M) away (widened to this if closer)
+    static final double MAX_SL_ATR5         = 1.3;   // reject if SL farther than 1.5 x ATR(5M) (never tightened)
+    static final double MAX_SL_PERCENT      = 5.0;
+    static final double MIN_SL_PERCENT      = 3.0;  // fee/slippage guard: reject if SL tighter than this
+    static final double TARGET_RR           = 1.0;
+
+    // =========================================================================
+    // Trade management (OFF by default). Moving the SL on the exchange re-sends
+    // create_tpsl for the position — verify that behaviour on a small size first.
+    // =========================================================================
+    static final boolean ENABLE_BREAKEVEN     = true;
+    static final double  BREAKEVEN_TRIGGER_R  = 2.0;
+    static final double  BREAKEVEN_OFFSET_PCT = 0.6;  // SL placed this % beyond entry (covers fees)
+    static final boolean ENABLE_TRAILING      = true;
+    static final double  TRAIL_ACTIVATE_R     = 2.0;
+    static final double  TRAIL_ATR5_MULT      = 0.1;
+    static final int     SL_MODIFY_MAX_FAILS  = 3;
 
     // =========================================================================
     // Timing / duplicate protection
     // =========================================================================
-    static final long ENTRY_MAX_AGE_MS = 90_000L;           // the closed 5M signal candle must be <= 90s old
+    static final long ENTRY_MAX_AGE_MS = 75_000L;           // 1M signal must be <= 75s old
     static final long COOLDOWN_MS      = 15L * 60 * 1000L;
     static final long SCAN_STEP_MS     = 60_000L;
     static final long SCAN_DELAY_MS    = 5_000L;
-    static final long PAPER_MAX_HOLD_MS = 24L * 60 * 60 * 1000L;
+    static final long TREND_USABLE_GRACE_MS = 5L * 60 * 1000L;
 
     static final boolean LOG_TRADES_CSV = true;
-    static final String  TRADE_LOG_FILE = "trade_log_v4.csv";
-    static final String  PAPER_LOG_FILE = "paper_trade_log_v4.csv";
+    static final String  TRADE_LOG_FILE = "trade_log_v3.csv";
 
     private static final double LIMIT_ORDER_BUFFER_PCT = 0.0005;
 
@@ -158,20 +168,18 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         double maxPrice, minPrice;
         long openedMs;
         String ctx = "";
-    }
-    static class PaperTrade {
-        boolean isLong;
-        double entry, sl, tp;
-        long openedMs;
-        String ctx = "";
+        int modifyFails = 0;
     }
     private static final Map<String, TradeInfo> tradeState = new ConcurrentHashMap<>();
-    private static final Map<String, PaperTrade> paperTrades = new ConcurrentHashMap<>();
     private static final Map<String, JSONObject> instrumentCache = new ConcurrentHashMap<>();
     private static long lastCacheUpdate = 0;
     private static final Map<String, Long> lastTradeTime = new ConcurrentHashMap<>();
     private static final Map<String, Long> lastSignalCandle = new ConcurrentHashMap<>();
-    private static final Map<String, HtfState> htfCache = new ConcurrentHashMap<>();
+    private static final Map<String, Trend15> trendCache = new ConcurrentHashMap<>();
+    private static final Map<String, Setup5> setupCache = new ConcurrentHashMap<>();
+    private static boolean timeLoggedThisScan = false;
+    private static boolean staleWarnedThisScan = false;
+    private static boolean volumeWarned = false;
 
     private static final String[] COIN_SYMBOLS = {
         "BANK","PIEVERSE","ALPINE","OG","XAU","CVC","KAT","SOON","MANTRA","LAB","EDGE","PIPPIN","BSB",
@@ -209,8 +217,50 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         "VANA","OGN","CELO","USDC","COW","0G","IOTA","SNX","WLD","1000SATS","ONDO","AEVO","BRETT","LAYER","TLM","KOMA"
     };
 
-    // Optional liquid subset (edit freely). When USE_LIQUID_LIST = true only these symbols are traded.
-    static final boolean USE_LIQUID_LIST = false;
+    
+    // private static final String[] COIN_SYMBOLS = {
+    //    "PIEVERSE","XAU","APE","ERA","US","RAVE","EDEN","LIT","BREV","MAGMA","BLESS","ZAMA",
+    //     "FRAX","ACU","1000FLOKI","ELSA","LINEA","SPACE","CLO","FIGHT","UMA","MEGA","MAV","TRIA",
+    //     "YGG","OPN","ROBO","SUI","GLM","MANTRA","SEI","CAKE","AUCTION","SENT","BSB","BASED","IRYS",
+    //     "ACE","WET","CL","PRL","GENIUS","WIF","MANTA","LSK","AIGENSYN","PHAROS","JUP","AXL","BOME",
+    //     "SLX","ZEST","AIOT","VVV","CAP","DATAIP","GRVT","TAO","BR","TURBO","BTC","ETH","ZK","LISTA",
+    //     "A","LTC","XAG","COAI","HANA","ZRO","SKYAI","COPPER","RARE","ETC","M","AKE","XLM","PIXEL",
+    //     "XAN","ADA","CROSS","XMR","G","DASH","ZEC","ATOM","TRUTH","BCH","NEO","IOST","FLUX","ALGO",
+    //     "ZRX","COMP","WLFI","POL","DOGE","BAND","OPG","FIDA","PROM","SANTOS","RLC","1000000MOG",
+    //     "GRASS","PNUT","TRB","KAIA","ARX","XAI","S","4","COTI","CHR","SOLV","SAGA","ORCA","1000LUNC",
+    //     "MOVE","VIRTUAL","ME","IOTX","GIGGLE","AVA","VELODROME","AIXBT","KMNO","LA","DEXE","ZBT",
+    //     "GRIFFAIN","BLUAI","CTSI","ROSE","TURTLE","IMX","SUN","APR","TA","ON","BIO","COOKIE",
+    //     "AVAAI","DOT","TRUMP","MELANIA","GMT","FLOCK","CLANKER","CYS","SUSHI","VTHO","DIA",
+    //     "SLP","GOAT","BMT","KGEN","GWEI","MUBARAK","LDO","ESP","DRIFT","FORM","PLUME","NIL",
+    //     "UNI","ZORA","RECALL","INIT","BZ","PARTI","NATGAS","SPX","BANK","AVAX","RIVER","BILL",
+    //     "ATH","XRP","KERNEL","JST","PUNDIX","HAEDAL","ALPINE","SOON","SOPH","HUMA","TRX","LINK",
+    //     "HYPE","HIVE","TAIKO","TAG","MYX","NEWT","AIN","USUAL","PUMP","ICNT","BNB","H","BAT",
+    //     "QTUM","ARC","AIO","BEAT","BTR","ALCH","THETA","VELVET","ARIA","PTB","UB","LIGHT","FF",
+    //     "EVAAI","GMX","LYN","TAC","LAB","ENJ","AT","MMT","UAI","AAVE","JCT","KSM","HEI","JASMY",
+    //     "NEAR","TST","SOL","OP","PLAY","INJ","STG","HOLO","ASR","B","LUNA2","RSR","INX","KAT",
+    //     "ICP","QNT","MAGIC","T","MINA","STX","ACH","LQTY","ID","GRT","NEIRO","XVS","1INCH","SAND",
+    //     "ANKR","RVN","SFP","KAVA","MANA","HBAR","ARB","MTL","C98","TUT","SIREN","MASK","1000XEC",
+    //     "AR","ARPA","FIL","LPT","ENS","PEOPLE","LUMIA","DUSK","FLOW","XVG","ARKM","POPCAT","ARK",
+    //     "MOODENG","SAFE","AXS","BICO","BIGTIME","WAXP","GAS","POWR","TIA","CHIP","STO","ORDI",
+    //     "BEAMX","1000BONK","PYTH","ETHW","1000RATS","ANIME","OPEN","DYM","BERA","PORTAL","BB",
+    //     "BANANAS31","CFX","SSV","TNSR","EDU","JELLYJELLY","BLUR","WAL","FHE","WCT","DEEP","SXT",
+    //     "NAORIS","OG","CVC","AWE","O","BEL","JOE","SQD","1000PEPE","CARV","FET","SAPIEN","MEME",
+    //     "AVNT","XPIN","ILV","KAS","BNT","STBL","BSV","RIF","SUPER","USTC","METIS","ETHFI","ENA",
+    //     "1MBABYDOGE","CATI","HMSTR","GPS","SHELL","KAITO","ACT","RPL","BAN","THE","AKT","MORPHO",
+    //     "CHILLGUY","AERO","MOCA","PENGU","PHA","RED","EPIC","TREE","1000CAT","MAVIA","FARTCOIN",
+    //     "PAXG","IN","ORDER","VET","ZEN","STABLE","CHZ","NIGHT","NOM","ZKP","SKR","GRAM","BIRB",
+    //     "CTR","KNC","ZIL","YFI","EGLD","RUNE","ASTR","ONE","1000SHIB","API3","SPELL","WOO","APT",
+    //     "PENDLE","AGLD","CYBER","CKB","ONG","MOVR","POLYX","TWT","STEEM","ALT","ZETA","REZ","RENDER",
+    //     "RONIN","STRK","W","SCR","CETUS","IO","MEW","SWARMS","SONIC","PIPPIN","PROMPT","MERL","F",
+    //     "ESPORTS","PROVE","XNY","USELESS","HEMI","Q","SKY","ZKC","FLUID","MITO","CFG","EDGE","RE",
+    //     "YB","MET","DOS","FOGO","BTW","ALLO","BROCCOLI714","HYPER","XPL","RESOLV","ASTER","KITE",
+    //     "SIGN","HOME","MON","CC","SAHARA","MIRA","EUL","TOWNS","SYRUP","C","DOLO","ALICE","BABY",
+    //     "SOMI","NOT","BARD","SPK","POWER","2Z","BANANA","ENSO","SYN","NXPC","GUN","XTZ","ONT","SKL",
+    //     "HOT","JTO","DOGS","EIGEN","GTC","GALA","NMR","CGPT","ZEREBRO","VANA","OGN","CELO","USDC",
+    //     "COW","0G","IOTA","SNX","DYDX","WLD","1000SATS","ONDO","AEVO","BRETT","LAYER","CRV","TLM","KOMA"
+    // };
+
+    // Liquid subset used when USE_LIQUID_LIST = true (edit freely).
     private static final Set<String> LIQUID_SYMBOLS = new HashSet<>(Arrays.asList(
         "BTC","ETH","SOL","XRP","DOGE","BNB","ADA","AVAX","LINK","DOT","LTC","BCH","TRX","ATOM",
         "NEAR","APT","ARB","OP","SUI","INJ","UNI","AAVE","FIL","ETC","XLM","HBAR","ICP","TIA","SEI",
@@ -230,22 +280,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             .toArray(String[]::new);
 
     // =========================================================================
-    // Small helpers
-    // =========================================================================
-    static int colourOf(double open, double close) { return close > open ? 1 : (close < open ? -1 : 0); }
-    static String colName(int c) { return c > 0 ? "GREEN" : (c < 0 ? "RED" : "DOJI"); }
-    static String stName(boolean green) { return green ? "GREEN" : "RED"; }
-    static String fmtTime(long ms) { return Instant.ofEpochMilli(ms).toString(); }
-
-    static long alignedStart(long ms, long bucketMs, long offsetMs) {
-        return Math.floorDiv(ms - offsetMs, bucketMs) * bucketMs + offsetMs;
-    }
-
-    private static void sleepMs(long ms) {
-        try { Thread.sleep(ms); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-    }
-
-    // =========================================================================
     // Candle helpers
     // =========================================================================
     // Assumes the candle "time" field is the candle OPEN time (seconds or ms).
@@ -263,7 +297,14 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return out;
     }
 
-    // True if the last candle in `closed` is the most recent COMPLETE tfMin bucket (UTC-aligned, offset 0).
+    static JSONArray tailOf(JSONArray arr, int n) {
+        if (arr == null || arr.length() <= n) return arr;
+        JSONArray out = new JSONArray();
+        for (int i = arr.length() - n; i < arr.length(); i++) out.put(arr.getJSONObject(i));
+        return out;
+    }
+
+    // True if the last candle in `closed` is the most recent COMPLETE tfMin bucket.
     static boolean lastClosedIsLatest(JSONArray closed, int tfMin, long nowMs) {
         if (closed == null || closed.length() == 0) return false;
         long tfMs = tfMin * 60_000L;
@@ -273,7 +314,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // Time-aligned aggregation: keeps ONLY complete buckets. Null if timestamps are missing.
-    static JSONArray aggregateByTime(JSONArray src, long bucketMs, long srcMs, long offsetMs) {
+    static JSONArray aggregateByTime(JSONArray src, long bucketMs, long srcMs) {
         if (src == null || src.length() == 0) return null;
         int need = (int) (bucketMs / srcMs);
         JSONArray out = new JSONArray();
@@ -282,7 +323,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         while (i < n) {
             long t0 = candleTimeMs(src.getJSONObject(i));
             if (t0 < 0) return null;
-            long bucketStart = alignedStart(t0, bucketMs, offsetMs);
+            long bucketStart = (t0 / bucketMs) * bucketMs;
             double open = src.getJSONObject(i).getDouble("open");
             double close = open;
             double high = Double.NEGATIVE_INFINITY, low = Double.POSITIVE_INFINITY, vol = 0;
@@ -291,7 +332,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             while (j < n) {
                 JSONObject c = src.getJSONObject(j);
                 long tj = candleTimeMs(c);
-                if (tj < 0 || alignedStart(tj, bucketMs, offsetMs) != bucketStart) break;
+                if (tj < 0 || (tj / bucketMs) * bucketMs != bucketStart) break;
                 high = Math.max(high, c.getDouble("high"));
                 low  = Math.min(low,  c.getDouble("low"));
                 vol += c.optDouble("volume", 0);
@@ -312,6 +353,21 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             i = Math.max(j, i + 1);
         }
         return out;
+    }
+
+    // COMPLETED candles only, oldest first. Native "1"/"5"; other timeframes from 5M/1M.
+    static JSONArray getClosedCandles(String pair, int tfMin, int bars) {
+        if (tfMin == 1 || tfMin == 5) {
+            return dropLastIfForming(fetchCandlesPaged(pair, String.valueOf(tfMin), tfMin, bars + 1));
+        }
+        int base = (tfMin % 5 == 0) ? 5 : 1;
+        int ratio = tfMin / base;
+        int baseBars = bars * ratio + ratio + 2;
+        JSONArray closedBase = dropLastIfForming(fetchCandlesPaged(pair, String.valueOf(base), base, baseBars));
+        if (closedBase == null) return null;
+        JSONArray agg = aggregateByTime(closedBase, tfMin * 60_000L, base * 60_000L);
+        if (agg == null) return null;
+        return tailOf(agg, bars);
     }
 
     static JSONArray fetchCandlesPaged(String pair, String res, int minsPerBar, int count) {
@@ -387,323 +443,323 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // =========================================================================
-    // HIGHER-TIMEFRAME STATE (closed candles only): Supertrend 1H/2H/3H/4H + closed 1H/2H colours
+    // 15M TREND: EMA50 vs EMA200 + Supertrend + ADX >= 20
     // =========================================================================
-    static class HtfState {
-        boolean valid;
-        long boundary;                                   // 1H bucket start this state was computed for
-        int side;                                        // +1 LONG candidate, -1 SHORT candidate, 0 none
-        final boolean[] stGreen = new boolean[4];        // index 0..3 = 1H..4H
-        final int[] closedColour = new int[4];
-        final long[] closedOpen = new long[4];
+    static class Trend15 {
+        boolean valid, bullish, bearish, stGreen;
+        boolean emaStUp, emaStDown;   // EMA+Supertrend only (no ADX) — used by the BTC filter
+        double ema50, ema200, adx, plusDI, minusDI;
+        long lastCandleOpen;
         String reason = "";
     }
 
-    static HtfState evaluateHtf(JSONArray closed5, long nowMs) {
-        HtfState h = new HtfState();
-        h.boundary = alignedStart(nowMs, HOUR_MS, HTF_ALIGN_OFFSET_MS);
-        StringBuilder sb = new StringBuilder();
-        for (int k = 0; k < 4; k++) {
-            long tfMs = (k + 1) * HOUR_MS;
-            JSONArray agg = aggregateByTime(closed5, tfMs, FIVE_MIN_MS, HTF_ALIGN_OFFSET_MS);
-            int cnt = agg == null ? 0 : agg.length();
-            if (cnt < HTF_MIN_BARS) {
-                h.reason = (k + 1) + "H not enough closed candles (" + cnt + "/" + HTF_MIN_BARS + ")";
-                return h;
-            }
-            JSONObject last = agg.getJSONObject(cnt - 1);
-            long lastOpen = candleTimeMs(last);
-            long expected = alignedStart(nowMs, tfMs, HTF_ALIGN_OFFSET_MS) - tfMs;
-            if (lastOpen != expected) {
-                h.reason = (k + 1) + "H latest closed candle missing/stale (have " + fmtTime(lastOpen) + ", expected " + fmtTime(expected) + ")";
-                return h;
-            }
-            double[] cl = extractCloses(agg), hi = extractHighs(agg), lo = extractLows(agg);
-            boolean[] st = calcSupertrend(hi, lo, cl, ST_PERIOD, ST_MULTIPLIER);
-            h.stGreen[k] = st[st.length - 1];
-            h.closedColour[k] = colourOf(last.getDouble("open"), last.getDouble("close"));
-            h.closedOpen[k] = lastOpen;
-            if (k > 0) sb.append(" | ");
-            sb.append(String.format("%dH[ST=%s, last CLOSED candle %s @%s]", k + 1, stName(h.stGreen[k]),
-                    colName(h.closedColour[k]), fmtTime(lastOpen)));
+    static Trend15 evaluate15mTrend(JSONArray c15) {
+        Trend15 r = new Trend15();
+        int need = EMA_200 + ST_PERIOD + 5;
+        if (c15 == null || c15.length() < need) {
+            r.reason = "not enough 15M candles (" + (c15 == null ? 0 : c15.length()) + "/" + need + ")";
+            return r;
         }
-        boolean allRed = !h.stGreen[0] && !h.stGreen[1] && !h.stGreen[2] && !h.stGreen[3];
-        boolean allGreen = h.stGreen[0] && h.stGreen[1] && h.stGreen[2] && h.stGreen[3];
-        if (allRed && h.closedColour[0] == 1 && h.closedColour[1] == 1) h.side = 1;
-        else if (allGreen && h.closedColour[0] == -1 && h.closedColour[1] == -1) h.side = -1;
-        h.valid = true;
-        h.reason = sb + " -> " + (h.side > 0 ? "LONG candidate" : (h.side < 0 ? "SHORT candidate" : "no setup"));
-        return h;
+        double[] cl = extractCloses(c15), hi = extractHighs(c15), lo = extractLows(c15);
+        double[] adxArr = calcADX(hi, lo, cl, ADX_PERIOD);
+        if (adxArr == null) {
+            r.reason = "ADX data insufficient";
+            return r;
+        }
+        r.ema50 = calcEMA(cl, EMA_50);
+        r.ema200 = calcEMA(cl, EMA_200);
+        boolean[] st = calcSupertrend(hi, lo, cl, ST_PERIOD, ST_MULTIPLIER);
+        r.stGreen = st[st.length - 1];
+        r.adx = adxArr[0]; r.plusDI = adxArr[1]; r.minusDI = adxArr[2];
+        r.lastCandleOpen = candleTimeMs(c15.getJSONObject(c15.length() - 1));
+        r.valid = true;
+        r.emaStUp = r.ema50 > r.ema200 && r.stGreen;
+        r.emaStDown = r.ema50 < r.ema200 && !r.stGreen;
+        boolean adxOk = r.adx >= ADX_MIN_TREND;
+        r.bullish = r.emaStUp && adxOk;
+        r.bearish = r.emaStDown && adxOk;
+        r.reason = String.format("15M EMA50=%.6f EMA200=%.6f Supertrend=%s ADX=%.1f(>=%.0f:%s) -> %s",
+                r.ema50, r.ema200, r.stGreen ? "GREEN" : "RED", r.adx, ADX_MIN_TREND, adxOk,
+                r.bullish ? "LONG trend" : (r.bearish ? "SHORT trend" : "SKIP (no clean trend)"));
+        return r;
     }
 
-    private static HtfState refreshHtfFor(String pair) {
-        for (int attempt = 1; attempt <= HTF_REFRESH_RETRIES; attempt++) {
-            long nowMs = System.currentTimeMillis();
-            JSONArray closed5 = dropLastIfForming(fetchCandlesPaged(pair, "5", 5, HTF_FETCH_5M_BARS + 1));
-            if (closed5 == null || closed5.length() == 0 || !lastClosedIsLatest(closed5, 5, nowMs)) {
-                sleepMs(HTF_RETRY_SLEEP_MS);      // data lag right after the boundary -> retry
-                continue;
-            }
-            HtfState h = evaluateHtf(closed5, nowMs);
-            htfCache.put(pair, h);
-            return h;
-        }
-        HtfState bad = new HtfState();
-        bad.reason = "5M data unavailable or stale after retries";
-        htfCache.put(pair, bad);
-        return bad;
+    static boolean trendUsable(Trend15 t, long nowMs) {
+        if (t == null || !t.valid || t.lastCandleOpen <= 0) return false;
+        return nowMs < t.lastCandleOpen + 2 * TF_TREND * 60_000L + TREND_USABLE_GRACE_MS;
     }
 
-    private static void refreshAllHtf(ExecutorService pool) throws InterruptedException {
-        long t0 = System.currentTimeMillis();
-        List<Callable<HtfState>> tasks = new ArrayList<>();
-        for (String pair : COINS_TO_TRADE) tasks.add(() -> refreshHtfFor(pair));
-        List<Future<HtfState>> results = pool.invokeAll(tasks);
-        int valid = 0, longs = 0, shorts = 0, bad = 0;
-        StringBuilder cands = new StringBuilder();
-        for (int i = 0; i < results.size(); i++) {
-            try {
-                HtfState h = results.get(i).get();
-                if (!h.valid) { bad++; continue; }
-                valid++;
-                if (h.side > 0) { longs++; cands.append(' ').append(COINS_TO_TRADE[i]).append("(L)"); }
-                if (h.side < 0) { shorts++; cands.append(' ').append(COINS_TO_TRADE[i]).append("(S)"); }
-            } catch (ExecutionException e) {
-                bad++;
-            }
-        }
-        System.out.println("[HTF] refresh done in " + (System.currentTimeMillis() - t0) / 1000 + "s: valid=" + valid
-                + " LONG-candidates=" + longs + " SHORT-candidates=" + shorts + " no-data=" + bad
-                + (cands.length() > 0 ? " |" + cands : ""));
-    }
-
-    // Background refresher: once at startup, then once per new 1H candle (closed-candle data only).
-    private static void startHtfRefresher() {
+    // Background refresher: once at startup, then once per new 15M candle.
+    private static void startTrendRefresher() {
         Thread t = new Thread(() -> {
-            ExecutorService pool = Executors.newFixedThreadPool(HTF_REFRESH_THREADS, r -> {
-                Thread w = new Thread(r, "htf-worker");
-                w.setDaemon(true);
-                return w;
-            });
             boolean first = true;
             while (!Thread.currentThread().isInterrupted()) {
                 try {
                     if (!first) {
+                        long tfMs = TF_TREND * 60_000L;
                         long now = System.currentTimeMillis();
-                        long next = alignedStart(now, HOUR_MS, HTF_ALIGN_OFFSET_MS) + HOUR_MS + HTF_REFRESH_DELAY_MS;
+                        long next = (now / tfMs + 1) * tfMs + 10_000L;
                         Thread.sleep(Math.max(1000L, next - now));
                     }
                     first = false;
-                    refreshAllHtf(pool);
+                    List<String> list = new ArrayList<>(Arrays.asList(COINS_TO_TRADE));
+                    if (USE_BTC_FILTER && !list.contains(BTC_PAIR)) list.add(0, BTC_PAIR);
+                    int ok = 0, bull = 0, bear = 0, bad = 0;
+                    for (String pair : list) {
+                        try {
+                            Trend15 tr = evaluate15mTrend(getClosedCandles(pair, TF_TREND, TREND_BARS_15M));
+                            trendCache.put(pair, tr);
+                            if (!tr.valid) { bad++; continue; }
+                            ok++;
+                            if (tr.bullish) bull++;
+                            if (tr.bearish) bear++;
+                        } catch (Exception e) {
+                            bad++;
+                            System.err.println("[TREND] " + pair + ": " + e.getMessage());
+                        }
+                    }
+                    Trend15 btc = trendCache.get(BTC_PAIR);
+                    System.out.println("[TREND] refresh done: valid=" + ok + " LONG=" + bull + " SHORT=" + bear
+                            + " no-data=" + bad + (btc != null && btc.valid ? " | BTC: " + btc.reason : ""));
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
                 } catch (Throwable th) {
-                    System.err.println("[HTF] refresher error: " + th.getMessage());
+                    System.err.println("[TREND] refresher error: " + th.getMessage());
                 }
             }
-            pool.shutdownNow();
-        }, "htf-refresher");
+        }, "trend-refresher");
         t.setDaemon(true);
         t.start();
     }
 
     // =========================================================================
-    // DEVELOPING 3H / 4H candle colour (current price vs the candle's actual open) — provisional filter only
+    // 5M SETUP: EMA9/21, close vs EMA50, pullback near EMA21, RSI14, volume
     // =========================================================================
-    static class DevResult {
-        boolean ok;
-        String reason = "";
-        long start3, start4;
-        double open3, open4, price;
-        int col3, col4;
-    }
-
-    static double openAt(JSONArray raw5, long startMs) {
-        if (raw5 == null) return Double.NaN;
-        for (int i = raw5.length() - 1; i >= 0; i--) {
-            JSONObject c = raw5.getJSONObject(i);
-            long t = candleTimeMs(c);
-            if (t == startMs) return c.getDouble("open");
-            if (t < startMs) break;
-        }
-        return Double.NaN;
-    }
-
-    // raw5 = 5M candles INCLUDING the forming one (only used to read the open of the developing bucket).
-    static DevResult evalDeveloping(JSONArray raw5, long nowMs, double price) {
-        DevResult d = new DevResult();
-        d.start3 = alignedStart(nowMs, 3 * HOUR_MS, HTF_ALIGN_OFFSET_MS);
-        d.start4 = alignedStart(nowMs, 4 * HOUR_MS, HTF_ALIGN_OFFSET_MS);
-        d.open3 = openAt(raw5, d.start3);
-        d.open4 = openAt(raw5, d.start4);
-        if (Double.isNaN(d.open3) || Double.isNaN(d.open4)) {
-            d.reason = "developing candle open unavailable (no 5M candle at " + fmtTime(Double.isNaN(d.open3) ? d.start3 : d.start4) + ")";
-            return d;
-        }
-        if (price <= 0) { d.reason = "no current price"; return d; }
-        d.price = price;
-        d.col3 = colourOf(d.open3, price);
-        d.col4 = colourOf(d.open4, price);
-        d.ok = true;
-        return d;
-    }
-
-    static boolean devMatches(int col3, int col4, boolean isLong) {
-        int want = isLong ? 1 : -1;
-        return col3 == want && col4 == want;
-    }
-
-    // Re-check right before entry. Returns null if still valid, otherwise the cancel reason.
-    static String recheckDeveloping(boolean isLong, DevResult dev, double px, long nowMs) {
-        if (alignedStart(nowMs, 3 * HOUR_MS, HTF_ALIGN_OFFSET_MS) != dev.start3
-                || alignedStart(nowMs, 4 * HOUR_MS, HTF_ALIGN_OFFSET_MS) != dev.start4)
-            return "3H/4H developing candle rolled over to a new candle - signal is stale";
-        if (px <= 0) return "no current price for developing-candle re-check";
-        int c3 = colourOf(dev.open3, px), c4 = colourOf(dev.open4, px);
-        if (!devMatches(c3, c4, isLong))
-            return String.format("developing candle colour changed before entry (3H=%s 4H=%s, price=%.6f)", colName(c3), colName(c4), px);
-        return null;
-    }
-
-    // =========================================================================
-    // 5M BREAKOUT of the previous confirmed swing high / low (closed candles only)
-    // =========================================================================
-    static class Breakout {
-        boolean ok;
-        double level;
-        int pivotIdx = -1;
+    static class Setup5 {
+        boolean valid, pass, trendUp, volChecked;
+        double close, ema9, ema21, ema50, rsi, atr5, vol, volAvg;
+        long lastCandleOpen;
         String reason = "";
     }
 
-    // hi/lo/cl = CLOSED 5M candles, oldest first; the last element is the signal candle.
-    // A swing high/low is "confirmed" when `pivotBars` candles on each side are strictly lower highs / higher lows.
-    static Breakout findBreakout(double[] hi, double[] lo, double[] cl, boolean isLong, int pivotBars, int lookback) {
-        Breakout b = new Breakout();
+    static Setup5 evaluate5mSetup(JSONArray c5, boolean trendUp) {
+        Setup5 s = new Setup5();
+        s.trendUp = trendUp;
+        if (c5 == null || c5.length() < SETUP_MIN_BARS_5M) {
+            s.reason = "not enough 5M candles (" + (c5 == null ? 0 : c5.length()) + "/" + SETUP_MIN_BARS_5M + ")";
+            return s;
+        }
+        double[] cl = extractCloses(c5), hi = extractHighs(c5), lo = extractLows(c5), vo = extractVolumes(c5);
         int n = cl.length;
-        if (n < pivotBars * 2 + 4) { b.reason = "not enough 5M candles"; return b; }
-        int maxPivot = n - 2 - pivotBars;                    // right-side candles must all be before the signal candle
-        int minPivot = Math.max(pivotBars, n - 1 - lookback);
-        int found = -1;
-        for (int i = maxPivot; i >= minPivot && found < 0; i--) {
-            boolean pivot = true;
-            for (int k = 1; k <= pivotBars && pivot; k++) {
-                if (isLong) { if (hi[i] <= hi[i - k] || hi[i] <= hi[i + k]) pivot = false; }
-                else        { if (lo[i] >= lo[i - k] || lo[i] >= lo[i + k]) pivot = false; }
+        double[] ema21s = calcEMASeries(cl, EMA_SLOW);
+        s.close = cl[n - 1];
+        s.ema9 = calcEMA(cl, EMA_FAST);
+        s.ema21 = ema21s[n - 1];
+        s.ema50 = calcEMA(cl, EMA_50);
+        s.atr5 = calcATR(hi, lo, cl, ATR_PERIOD);
+        s.rsi = calcRSI(cl, RSI_SETUP_PERIOD);
+        s.lastCandleOpen = candleTimeMs(c5.getJSONObject(n - 1));
+        s.valid = true;
+
+        boolean emaOk = trendUp ? s.ema9 > s.ema21 : s.ema9 < s.ema21;
+        boolean ema50Ok = trendUp ? s.close > s.ema50 : s.close < s.ema50;
+        boolean near = false;
+        for (int i = Math.max(0, n - SETUP_PULLBACK_BARS); i <= n - 1; i++) {
+            double zone = SETUP_PULLBACK_ZONE_ATR * s.atr5;
+            if (trendUp ? lo[i] <= ema21s[i] + zone : hi[i] >= ema21s[i] - zone) { near = true; break; }
+        }
+        boolean rsiOk = trendUp ? s.rsi > 50 : s.rsi < 50;
+
+        s.vol = vo[n - 1];
+        s.volAvg = smaBefore(vo, n - 1, VOLUME_SMA_PERIOD);
+        boolean volOk = true;
+        if (USE_VOLUME_FILTER) {
+            if (s.volAvg > 0) { s.volChecked = true; volOk = s.vol >= VOLUME_MULT * s.volAvg; }
+            else if (!volumeWarned) {
+                volumeWarned = true;
+                System.out.println("[WARN] volume data missing/zero in candles — volume filter skipped");
             }
-            if (pivot) found = i;
         }
-        if (found < 0) {
-            b.reason = "no confirmed swing " + (isLong ? "high" : "low") + " in last " + lookback + " 5M candles";
-            return b;
-        }
-        double level = isLong ? hi[found] : lo[found];
-        b.level = level;
-        b.pivotIdx = found;
-        for (int j = found + 1; j <= n - 2; j++) {
-            if (isLong ? cl[j] > level : cl[j] < level) {
-                b.reason = String.format("swing %s %.6f was already broken earlier - not a fresh breakout", isLong ? "high" : "low", level);
-                return b;
-            }
-        }
-        double last = cl[n - 1];
-        b.ok = isLong ? last > level : last < level;
-        b.reason = String.format("swing %s=%.6f lastClose=%.6f", isLong ? "high" : "low", level, last);
-        return b;
+        s.pass = emaOk && ema50Ok && near && rsiOk && volOk;
+        s.reason = String.format("5M ema9%s21=%s close%sEMA50=%s pullbackNearEMA21=%s RSI14=%.1f(ok=%s) vol=%.0f/avg%.0f(ok=%s%s) ATR5=%.6f",
+                trendUp ? ">" : "<", emaOk, trendUp ? ">" : "<", ema50Ok, near, s.rsi, rsiOk,
+                s.vol, s.volAvg, volOk, s.volChecked ? "" : ",skipped", s.atr5);
+        return s;
     }
 
     // =========================================================================
-    // Fixed SL / TP from the ACTUAL average entry price
+    // 1M ENTRY TRIGGER (VWAP is evaluated separately, after the cheap checks pass)
+    // =========================================================================
+    static class Entry1 {
+        boolean valid, triggeredExVwap;
+        double close, ema9, ema21, atr1, rsi7, swingLevel;
+        long lastCandleOpen;
+        String reason = "";
+    }
+
+    static Entry1 evaluate1mEntry(JSONArray c1, boolean trendUp) {
+        Entry1 t = new Entry1();
+        if (c1 == null || c1.length() < ENTRY_MIN_BARS_1M) {
+            t.reason = "not enough 1M candles (" + (c1 == null ? 0 : c1.length()) + "/" + ENTRY_MIN_BARS_1M + ")";
+            return t;
+        }
+        double[] cl = extractCloses(c1), op = extractOpens(c1), hi = extractHighs(c1), lo = extractLows(c1);
+        int n = cl.length;
+        t.ema9 = calcEMA(cl, EMA_FAST);
+        t.ema21 = calcEMA(cl, EMA_SLOW);
+        t.atr1 = calcATR(hi, lo, cl, ATR_PERIOD);
+        t.rsi7 = calcRSI(cl, RSI_ENTRY_PERIOD);
+        t.close = cl[n - 1];
+        t.lastCandleOpen = candleTimeMs(c1.getJSONObject(n - 1));
+        t.valid = true;
+
+        boolean emaOk = trendUp ? t.ema9 > t.ema21 : t.ema9 < t.ema21;
+        boolean closeEma9 = trendUp ? t.close > t.ema9 : t.close < t.ema9;
+        boolean candleOk = trendUp ? cl[n - 1] > op[n - 1] : cl[n - 1] < op[n - 1];
+        boolean breakOk = trendUp ? cl[n - 1] > hi[n - 2] : cl[n - 1] < lo[n - 2];  // closes beyond previous candle high/low
+        double distAtr = t.atr1 > 0 ? Math.abs(t.close - t.ema9) / t.atr1 : Double.POSITIVE_INFINITY;
+        boolean extOk = distAtr <= MAX_EMA_EXTENSION_ATR;
+
+        t.swingLevel = trendUp ? recentLow(lo, SWING_LOOKBACK_1M) : recentHigh(hi, SWING_LOOKBACK_1M);
+        t.triggeredExVwap = emaOk && closeEma9 && candleOk && breakOk && extOk;
+        t.reason = String.format("1M ema9%s21=%s closeVsEMA9=%s directional=%s breakPrevCandle=%s extension=%.2fATR(ok=%s) RSI7=%.1f(log only)",
+                trendUp ? ">" : "<", emaOk, closeEma9, candleOk, breakOk, distAtr, extOk, t.rsi7);
+        return t;
+    }
+
+    // Anchored VWAP from UTC midnight. NaN if there is no volume.
+    static double dayVwap(JSONArray c1, long dayStartMs) {
+        double pv = 0, v = 0;
+        if (c1 == null) return Double.NaN;
+        for (int i = 0; i < c1.length(); i++) {
+            JSONObject c = c1.getJSONObject(i);
+            long t = candleTimeMs(c);
+            if (t < dayStartMs) continue;
+            double vol = c.optDouble("volume", 0);
+            double tp = (c.getDouble("high") + c.getDouble("low") + c.getDouble("close")) / 3.0;
+            pv += tp * vol;
+            v += vol;
+        }
+        return v > 0 ? pv / v : Double.NaN;
+    }
+
+    // VWAP side check. Skipped (true) when disabled, right after UTC midnight, or when volume is unavailable.
+    static boolean vwapAllows(boolean trendUp, double close, double vwap, long nowMs) {
+        if (!USE_VWAP_FILTER) return true;
+        long minutesSinceMidnight = (nowMs % 86_400_000L) / 60_000L;
+        if (minutesSinceMidnight < VWAP_MIN_MINUTES_SINCE_UTC_MIDNIGHT) return true;
+        if (Double.isNaN(vwap)) return true;
+        return trendUp ? close > vwap : close < vwap;
+    }
+
+    static double recentLow(double[] lo, int lookback) {
+        int n = lo.length, start = Math.max(0, n - lookback);
+        double min = Double.POSITIVE_INFINITY;
+        for (int i = start; i < n; i++) min = Math.min(min, lo[i]);
+        return min;
+    }
+
+    static double recentHigh(double[] hi, int lookback) {
+        int n = hi.length, start = Math.max(0, n - lookback);
+        double max = Double.NEGATIVE_INFINITY;
+        for (int i = start; i < n; i++) max = Math.max(max, hi[i]);
+        return max;
+    }
+
+    // =========================================================================
+    // SL / TP
+    //   SL = 1M swing -/+ SL_ATR5_BUFFER x ATR(5M); widened to MIN_SL_ATR1 x ATR(1M) if closer.
+    //   Rejected (never tightened) if farther than MAX_SL_ATR5 x ATR(5M), wider than MAX_SL_PERCENT
+    //   or tighter than MIN_SL_PERCENT (fees). TP = entry +/- RR x risk.
     // =========================================================================
     static class SlTp {
         boolean ok;
-        double sl, tp, risk;
+        double sl, tp, slPercent, risk;
         String reason = "";
     }
 
-    static SlTp computeFixedSlTp(boolean isLong, double entry, double tick) {
+    static SlTp computeSlTp(boolean isLong, double entry, double swing1m, double atr1, double atr5, double tick) {
         SlTp r = new SlTp();
-        if (entry <= 0 || Double.isNaN(entry)) { r.reason = "invalid entry price"; return r; }
-        double slRaw = isLong ? entry * (1 - FIXED_SL_PERCENT / 100.0) : entry * (1 + FIXED_SL_PERCENT / 100.0);
-        double tpRaw = isLong ? entry * (1 + FIXED_TP_PERCENT / 100.0) : entry * (1 - FIXED_TP_PERCENT / 100.0);
-        double sl = roundToTick(slRaw, tick), tp = roundToTick(tpRaw, tick);
+        if (atr1 <= 0 || atr5 <= 0 || entry <= 0 || Double.isInfinite(swing1m) || Double.isNaN(swing1m)) {
+            r.reason = "invalid ATR / entry / swing";
+            return r;
+        }
+        double sl = isLong ? swing1m - SL_ATR5_BUFFER * atr5 : swing1m + SL_ATR5_BUFFER * atr5;
+        if (isLong ? sl >= entry : sl <= entry) {
+            r.reason = "SL on wrong side of entry";
+            return r;
+        }
+        double minDist = MIN_SL_ATR1 * atr1;
+        if (Math.abs(entry - sl) < minDist) sl = isLong ? entry - minDist : entry + minDist; // widen only
+        double dist = Math.abs(entry - sl);
+        if (dist > MAX_SL_ATR5 * atr5) {
+            r.reason = String.format("SL too far (%.2f ATR5 > %.2f)", dist / atr5, MAX_SL_ATR5);
+            return r;
+        }
+        double slPct = dist / entry * 100.0;
+        if (slPct > MAX_SL_PERCENT) {
+            r.reason = String.format("SL too wide (%.2f%% > %.2f%%)", slPct, MAX_SL_PERCENT);
+            return r;
+        }
+        if (slPct < MIN_SL_PERCENT) {
+            r.reason = String.format("SL too tight for fees/slippage (%.2f%% < %.2f%%)", slPct, MIN_SL_PERCENT);
+            return r;
+        }
+        double tp = isLong ? entry + dist * TARGET_RR : entry - dist * TARGET_RR;
+        sl = roundToTick(sl, tick);
+        tp = roundToTick(tp, tick);
         if (isLong ? (sl >= entry || tp <= entry) : (sl <= entry || tp >= entry)) {
             r.reason = "SL/TP collapsed onto entry after tick rounding";
             return r;
         }
-        r.ok = true; r.sl = sl; r.tp = tp; r.risk = Math.abs(entry - sl);
+        r.ok = true; r.sl = sl; r.tp = tp; r.slPercent = slPct; r.risk = Math.abs(entry - sl);
         return r;
     }
 
-    // =========================================================================
-    // Quantity: precision, minimum quantity / notional validation
-    // =========================================================================
-    static class QtyResult {
-        double qty;
-        String reason = "";
-    }
-
-    // Instrument field names (quantity_increment / min_quantity / min_notional / max_quantity) are read defensively:
-    // a missing field simply skips that check. The first instrument's keys are printed at startup so you can verify.
-    static QtyResult sizeQuantity(double rawQty, double price, boolean integerOnly, JSONObject inst) {
-        QtyResult r = new QtyResult();
-        double inc = inst == null ? 0 : inst.optDouble("quantity_increment", 0);
-        double qty;
-        if (inc > 0) {
-            BigDecimal bi = BigDecimal.valueOf(inc);
-            qty = BigDecimal.valueOf(rawQty).divide(bi, 0, RoundingMode.FLOOR).multiply(bi).doubleValue();
-        } else {
-            qty = integerOnly ? Math.floor(rawQty) : Math.floor(rawQty * 100) / 100.0;
+    // Legacy: notional = FIXED_MARGIN INR. Optional: risk-based sizing (USE_RISK_SIZING).
+    static double calcQuantity(double entryPrice, String pair, double slDistance) {
+        double qty = FIXED_MARGIN / (entryPrice * USDT_INR_RATE);
+        if (USE_RISK_SIZING && RISK_PER_TRADE_INR > 0 && slDistance > 0) {
+            double riskQty = RISK_PER_TRADE_INR / (slDistance * USDT_INR_RATE);
+            double capQty = MAX_NOTIONAL_INR / (entryPrice * USDT_INR_RATE);
+            qty = Math.min(riskQty, capQty);
         }
-        double minQty = inst == null ? 0 : inst.optDouble("min_quantity", 0);
-        double minNotional = inst == null ? 0 : inst.optDouble("min_notional", 0);
-        double maxQty = inst == null ? 0 : inst.optDouble("max_quantity", 0);
-        if (qty <= 0) r.reason = "quantity rounds to 0";
-        else if (minQty > 0 && qty < minQty) r.reason = String.format("quantity %.6f below min quantity %.6f", qty, minQty);
-        else if (minNotional > 0 && qty * price < minNotional) r.reason = String.format("notional %.4f below min notional %.4f", qty * price, minNotional);
-        else if (maxQty > 0 && qty > maxQty) r.reason = String.format("quantity %.6f above max quantity %.6f", qty, maxQty);
-        else r.qty = qty;
-        return r;
+        double finalQty = INTEGER_QTY_PAIRS.contains(pair) ? Math.floor(qty) : Math.floor(qty * 100) / 100.0;
+        return Math.max(finalQty, 0);
     }
 
-    static boolean isPartialFill(double requested, double filled) {
-        return filled > 0 && filled < requested * 0.999;
-    }
-
-    static boolean isErrorResponse(String resp) {
-        if (resp == null || resp.trim().isEmpty()) return true;
-        String l = resp.toLowerCase();
-        return l.contains("err_code_dcx") || l.contains("\"status\":\"error\"") || l.contains("\"code\":4")
-                || l.contains("\"code\":5") || l.startsWith("<");
-    }
-
-    // One signal per symbol+direction per closed 5M candle. Returns false if this candle was already signalled.
-    static boolean registerSignal(Map<String, Long> registry, String key, long candleOpen) {
-        Long prev = registry.get(key);
-        if (prev != null && prev == candleOpen) return false;
-        registry.put(key, candleOpen);
-        return true;
+    // =========================================================================
+    // Breakeven / trailing: returns the new SL (never loosened, never beyond price).
+    // =========================================================================
+    static double managedSl(boolean isLong, double entry, double risk, double curSl, double price, double atr5,
+                            boolean beOn, boolean trailOn) {
+        if (risk <= 0 || price <= 0) return curSl;
+        double r = isLong ? (price - entry) / risk : (entry - price) / risk;
+        double newSl = curSl;
+        if (beOn && r >= BREAKEVEN_TRIGGER_R) {
+            double be = isLong ? entry * (1 + BREAKEVEN_OFFSET_PCT / 100.0) : entry * (1 - BREAKEVEN_OFFSET_PCT / 100.0);
+            newSl = isLong ? Math.max(newSl, be) : Math.min(newSl, be);
+        }
+        if (trailOn && atr5 > 0 && r >= TRAIL_ACTIVATE_R) {
+            double tr = isLong ? price - TRAIL_ATR5_MULT * atr5 : price + TRAIL_ATR5_MULT * atr5;
+            newSl = isLong ? Math.max(newSl, tr) : Math.min(newSl, tr);
+        }
+        if (isLong ? newSl <= curSl : newSl >= curSl) return curSl;     // only tighten in profit direction
+        if (isLong ? newSl >= price : newSl <= price) return curSl;     // must stay behind price
+        return newSl;
     }
 
     // =========================================================================
     // Main loop — one cycle per minute (aligned to the minute boundary + a few seconds)
     // =========================================================================
     public static void main(String[] args) {
-        if (args.length > 0 && "--selftest".equals(args[0])) {
-            System.exit(selfTest() ? 0 : 1);
-            return;
-        }
-        System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
-                + " | multi-TF counter-Supertrend 1H/2H/3H/4H + 15M EMA + 5M swing breakout"
-                + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | liquid list=" + USE_LIQUID_LIST
-                + " (" + COINS_TO_TRADE.length + " symbols) ===");
-        if (TRAILING_ENABLED) System.out.println("[WARN] TRAILING_ENABLED=true but trailing is not implemented in this strategy version - ignored");
-        if (LIVE_TRADING_ENABLED && (API_KEY == null || API_SECRET == null)) {
-            System.err.println("FATAL: LIVE_TRADING_ENABLED but DELTA_API_KEY / DELTA_API_SECRET are not set");
-            return;
-        }
+        System.out.println("=== Bot starting (15M trend / 5M setup / 1M entry — RR " + TARGET_RR
+                + ", BTC filter=" + USE_BTC_FILTER + ", liquid list=" + USE_LIQUID_LIST
+                + " (" + COINS_TO_TRADE.length + " symbols), breakeven=" + ENABLE_BREAKEVEN
+                + ", trailing=" + ENABLE_TRAILING + ") ===");
         initInstrumentCache();
-        startHtfRefresher();
+        startTrendRefresher();
 
         while (true) {
             try {
@@ -724,299 +780,192 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     private static void runCycle() {
-        Set<String> active;
-        if (LIVE_TRADING_ENABLED) {
-            active = getActivePositions();
-            if (active == null) {
-                System.err.println("Positions API failed — skipping this cycle (no entries, no cleanup).");
-                return;
-            }
-            System.out.println("Active positions: " + active);
-            handleClosedTrades(active);
-            manageOpenTrades(active);
-        } else {
-            active = new HashSet<>();
-            updatePaperTrades();
+        Set<String> active = getActivePositions();
+        if (active == null) {
+            System.err.println("Positions API failed — skipping this cycle (no entries, no cleanup).");
+            return;
         }
+        System.out.println("Active positions: " + active);
+        handleClosedTrades(active);
+        manageOpenTrades(active);
 
-        if (active.size() + paperTrades.size() >= MAX_OPEN_POSITIONS) {
+        if (active.size() >= MAX_OPEN_POSITIONS) {
             System.out.println("MAX_OPEN_POSITIONS reached — skipping entries.");
         } else {
             runEntryScan(active);
         }
-        if (LIVE_TRADING_ENABLED) ensureTpSlForOpenPositions();  // ALWAYS runs — protection never depends on entry filters
+        ensureTpSlForOpenPositions();  // ALWAYS runs — protection never depends on entry filters
     }
 
-    private static void reject(Map<String, Integer> counts, String reason) { counts.merge(reason, 1, Integer::sum); }
-
     private static void runEntryScan(Set<String> active) {
-        Map<String, Integer> rej = new TreeMap<>();
-        int candidates = 0, signals = 0;
-        long cycleNow = System.currentTimeMillis();
-        long curBoundary = alignedStart(cycleNow, HOUR_MS, HTF_ALIGN_OFFSET_MS);
+        timeLoggedThisScan = false;
+        staleWarnedThisScan = false;
+        int noTrend = 0, btcBlocked = 0, stale = 0, late = 0, setupFail = 0, entryFail = 0, vwapFail = 0, signals = 0;
+
+        Trend15 btc = trendCache.get(BTC_PAIR);
+        boolean btcOk = !USE_BTC_FILTER || trendUsable(btc, System.currentTimeMillis());
 
         for (String pair : COINS_TO_TRADE) {
             try {
-                if (active.size() + paperTrades.size() >= MAX_OPEN_POSITIONS) break;
-                if (active.contains(pair) || paperTrades.containsKey(pair)) continue;   // no duplicate position per symbol
+                if (active.size() >= MAX_OPEN_POSITIONS) break;
+                if (active.contains(pair)) continue;
                 if (System.currentTimeMillis() - lastTradeTime.getOrDefault(pair, 0L) < COOLDOWN_MS) continue;
 
-                HtfState h = htfCache.get(pair);
-                if (h == null || !h.valid) { reject(rej, "noHtfData"); continue; }
-                if (h.boundary != curBoundary) { reject(rej, "htfNotRefreshedThisHour"); continue; }
-                if (h.side == 0) { reject(rej, "noHtfSetup"); continue; }
-                candidates++;
-                boolean isLong = h.side > 0;
-                String dir = isLong ? "LONG" : "SHORT";
-                String sigKey = pair + "|" + dir;
-
                 long now = System.currentTimeMillis();
-                long expected5 = alignedStart(now, FIVE_MIN_MS, 0L) - FIVE_MIN_MS;
-                Long prevSig = lastSignalCandle.get(sigKey);
-                if (prevSig != null && prevSig == expected5) { reject(rej, "duplicateSignal"); continue; }
-
-                JSONArray raw5 = fetchCandlesPaged(pair, "5", 5, ENTRY_FETCH_5M + 1);
-                JSONArray c5 = dropLastIfForming(raw5);
-                if (c5 == null || c5.length() < ENTRY_MIN_BARS_5M) { reject(rej, "data5m"); continue; }
-                if (!lastClosedIsLatest(c5, 5, now)) { reject(rej, "stale5m"); continue; }
-                long lastOpen5 = candleTimeMs(c5.getJSONObject(c5.length() - 1));
-                long ageMs = now - (lastOpen5 + FIVE_MIN_MS);
-                if (ageMs > ENTRY_MAX_AGE_MS) { reject(rej, "lateSignalCandle"); continue; }
-
-                // ---- 7. 5M swing breakout (closed candles) ----
-                Breakout b = findBreakout(extractHighs(c5), extractLows(c5), extractCloses(c5), isLong, SWING_PIVOT_BARS, SWING_LOOKBACK_5M);
-                String d5 = String.format("5M[CLOSED @%s] %s breakout=%s", fmtTime(lastOpen5), b.reason, b.ok);
-                if (!b.ok) { reject(rej, "no5mBreakout"); logCandidate(pair, dir, h, d5, "REJECT: no 5M breakout"); continue; }
-
-                // ---- 6. 15M EMA9/EMA21 (closed 15M candles) ----
-                JSONArray c15 = aggregateByTime(c5, FIFTEEN_MIN_MS, FIVE_MIN_MS, 0L);
-                if (c15 == null || c15.length() < EMA15_MIN_BARS || !lastClosedIsLatest(c15, 15, now)) {
-                    reject(rej, "data15m");
-                    logCandidate(pair, dir, h, d5, "REJECT: 15M closed data insufficient/stale");
+                Trend15 tr = trendCache.get(pair);
+                if (!trendUsable(tr, now)) { noTrend++; continue; }
+                if (tr.bullish && tr.bearish) {
+                    System.out.println("SKIP - " + pair + " - LONG and SHORT both true (inconsistent)");
                     continue;
                 }
-                double[] cl15 = extractCloses(c15);
-                double ema9 = calcEMA(cl15, EMA_FAST), ema21 = calcEMA(cl15, EMA_SLOW);
-                boolean emaOk = isLong ? ema9 > ema21 : ema9 < ema21;
-                d5 += String.format(" | 15M[CLOSED @%s] EMA9=%.6f EMA21=%.6f ok=%s",
-                        fmtTime(candleTimeMs(c15.getJSONObject(c15.length() - 1))), ema9, ema21, emaOk);
-                if (!emaOk) { reject(rej, "ema15mMismatch"); logCandidate(pair, dir, h, d5, "REJECT: 15M EMA not confirming"); continue; }
+                if (!tr.bullish && !tr.bearish) continue;   // 15M says SKIP
+                boolean trendUp = tr.bullish;
+                String dir = trendUp ? "LONG" : "SHORT";
 
-                // ---- 4/5. developing 3H + 4H candle colours (provisional filter) ----
-                double price = getLastPrice(pair);
-                DevResult dev = evalDeveloping(raw5, now, price);
-                if (!dev.ok) { reject(rej, "devCandleUnavailable"); logCandidate(pair, dir, h, d5, "REJECT: " + dev.reason); continue; }
-                d5 += String.format(" | 3H[DEVELOPING open@%s=%.6f] %s | 4H[DEVELOPING open@%s=%.6f] %s | price=%.6f",
-                        fmtTime(dev.start3), dev.open3, colName(dev.col3), fmtTime(dev.start4), dev.open4, colName(dev.col4), dev.price);
-                if (!devMatches(dev.col3, dev.col4, isLong)) {
-                    reject(rej, "devCandleColour");
-                    logCandidate(pair, dir, h, d5, "REJECT: developing 3H/4H colour not " + (isLong ? "GREEN" : "RED"));
-                    continue;
+                if (USE_BTC_FILTER && !pair.equals(BTC_PAIR)) {
+                    if (!btcOk) { btcBlocked++; continue; }   // fail closed when BTC trend is unavailable
+                    if (trendUp ? btc.emaStDown : btc.emaStUp) { btcBlocked++; continue; }
                 }
 
-                // ---- all conditions satisfied ----
-                if (!registerSignal(lastSignalCandle, sigKey, lastOpen5)) { reject(rej, "duplicateSignal"); continue; }
+                // ---- 5M setup: evaluated once per closed 5M candle, then cached ----
+                long expected5 = (now / 300_000L) * 300_000L - 300_000L;
+                Setup5 su = setupCache.get(pair);
+                if (su == null || su.lastCandleOpen != expected5 || su.trendUp != trendUp) {
+                    JSONArray c5 = dropLastIfForming(fetchCandlesPaged(pair, "5", 5, SETUP_FETCH_5M + 1));
+                    if (c5 == null || c5.length() < SETUP_MIN_BARS_5M) {
+                        System.err.println("  [ERROR] 5M data insufficient for " + pair);
+                        continue;
+                    }
+                    if (!lastClosedIsLatest(c5, TF_SETUP, now)) { stale++; continue; }
+                    su = evaluate5mSetup(c5, trendUp);
+                    setupCache.put(pair, su);
+                    System.out.println("  " + pair + " [" + dir + "] " + tr.reason + " | " + su.reason
+                            + " | SETUP " + (su.valid && su.pass ? "PASS" : "FAIL"));
+                }
+                if (!su.valid || !su.pass) { setupFail++; continue; }
+
+                // ---- 1M entry (shortlist only) ----
+                JSONArray c1 = dropLastIfForming(fetchCandlesPaged(pair, "1", 1, ENTRY_FETCH_1M + 1));
+                if (c1 == null || c1.length() < ENTRY_MIN_BARS_1M) {
+                    System.err.println("  [ERROR] 1M data insufficient for " + pair);
+                    continue;
+                }
+                long lastOpen1 = candleTimeMs(c1.getJSONObject(c1.length() - 1));
+                if (!lastClosedIsLatest(c1, TF_ENTRY, now)) {
+                    stale++;
+                    if (!staleWarnedThisScan) {
+                        staleWarnedThisScan = true;
+                        long cur = (now / 60_000L) * 60_000L;
+                        System.out.println("[TIME-CHECK] " + pair + " last closed 1M open=" + lastOpen1 + " expected=" + (cur - 60_000L)
+                                + (lastOpen1 == cur ? "  WARNING: equals CURRENT minute -> API 'time' may be CLOSE time or last candle is forming"
+                                                    : "  (data lag or missing candle)"));
+                    }
+                    continue;
+                }
+                long ageMs = now - (lastOpen1 + 60_000L);
+                if (!timeLoggedThisScan) {
+                    timeLoggedThisScan = true;
+                    System.out.printf("[TIME-CHECK] %s last closed 1M open=%d age=%.1fs%n", pair, lastOpen1, ageMs / 1000.0);
+                }
+                if (ageMs > ENTRY_MAX_AGE_MS) { late++; continue; }
+
+                Entry1 e = evaluate1mEntry(c1, trendUp);
+                if (!e.valid || !e.triggeredExVwap) { entryFail++; continue; }
+
+                double vwap = Double.NaN;
+                if (USE_VWAP_FILTER) {
+                    long dayStart = (now / 86_400_000L) * 86_400_000L;
+                    int mins = (int) ((now - dayStart) / 60_000L) + 2;
+                    JSONArray day = dropLastIfForming(fetchCandlesPaged(pair, "1", 1, mins));
+                    vwap = dayVwap(day, dayStart);
+                }
+                boolean vwapOk = vwapAllows(trendUp, e.close, vwap, now);
+                System.out.printf("  %s [%s] %s | VWAP=%.6f(ok=%s) | ENTRY %s%n", pair, dir, e.reason, vwap, vwapOk,
+                        vwapOk ? "PASS" : "FAIL");
+                if (!vwapOk) { vwapFail++; continue; }
+
+                Long prevSig = lastSignalCandle.get(pair);
+                if (prevSig != null && prevSig == e.lastCandleOpen) continue;   // one signal per symbol per 1M candle
+                lastSignalCandle.put(pair, e.lastCandleOpen);
                 signals++;
-                logCandidate(pair, dir, h, d5, "SIGNAL");
-                String ctx = String.format("ema15=%.6f/%.6f swing=%.6f", ema9, ema21, b.level);
-                handleSignal(pair, isLong, dev, ctx, active);
+
+                String ctx = String.format("adx15=%.1f rsi5=%.1f rsi1=%.1f atr1=%.6f atr5=%.6f",
+                        tr.adx, su.rsi, e.rsi7, e.atr1, su.atr5);
+                executeEntry(pair, trendUp, e.swingLevel, e.atr1, su.atr5, ctx, active);
             } catch (Exception ex) {
                 System.err.println("Error on " + pair + ": " + ex.getMessage());
             }
         }
-        System.out.println("=== Scan complete | mode=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER") + " htfCandidates=" + candidates
-                + " signals=" + signals + " | rejections=" + rej + " ===");
-    }
-
-    private static void logCandidate(String pair, String dir, HtfState h, String detail, String outcome) {
-        System.out.println("  [CAND] " + pair + " [" + dir + "] " + h.reason + " | " + detail + " | -> " + outcome);
-    }
-
-    private static void handleSignal(String pair, boolean isLong, DevResult dev, String ctx, Set<String> active) {
-        double px = getLastPrice(pair);
-        String cancel = recheckDeveloping(isLong, dev, px, System.currentTimeMillis());
-        if (cancel != null) {
-            System.out.println("SIGNAL CANCELLED - " + pair + " [" + (isLong ? "LONG" : "SHORT") + "] - " + cancel);
-            return;
-        }
-        if (LIVE_TRADING_ENABLED) executeEntry(pair, isLong, dev, ctx, active);
-        else paperEntry(pair, isLong, px, ctx);
+        System.out.println("=== Scan complete | signals=" + signals + " noTrend=" + noTrend + " btcBlocked=" + btcBlocked
+                + " stale=" + stale + " late=" + late + " setupFail=" + setupFail + " entryFail=" + entryFail
+                + " vwapFail=" + vwapFail + " ===");
     }
 
     // =========================================================================
-    // PAPER trading (default): simulated entry at the signal price, SL/TP resolved from 1M candles
+    // Order execution — limit order, ACTUAL fill price, SL/TP computed ONCE from the fill,
+    // exchange-side TP/SL with retries.
     // =========================================================================
-    private static void paperEntry(String pair, boolean isLong, double price, String ctx) {
-        SlTp s = computeFixedSlTp(isLong, price, getTickSize(pair));
-        if (!s.ok) { System.out.println("[PAPER] SKIP - " + pair + " - " + s.reason); return; }
-        PaperTrade p = new PaperTrade();
-        p.isLong = isLong; p.entry = price; p.sl = s.sl; p.tp = s.tp;
-        p.openedMs = System.currentTimeMillis(); p.ctx = ctx;
-        paperTrades.put(pair, p);
-        lastTradeTime.put(pair, p.openedMs);
-        System.out.printf("[PAPER-ENTRY] %s %s entry=%.6f SL=%.6f TP=%.6f (no real order sent)%n", pair, isLong ? "LONG" : "SHORT", price, s.sl, s.tp);
-    }
-
-    private static void updatePaperTrades() {
-        if (paperTrades.isEmpty()) return;
-        long now = System.currentTimeMillis();
-        for (Iterator<Map.Entry<String, PaperTrade>> it = paperTrades.entrySet().iterator(); it.hasNext();) {
-            Map.Entry<String, PaperTrade> en = it.next();
-            String pair = en.getKey();
-            PaperTrade p = en.getValue();
-            try {
-                long firstFullMin = (p.openedMs / MIN_MS + 1) * MIN_MS;        // first 1M candle that opens after the entry
-                int minutes = (int) Math.max(3, (now - firstFullMin) / MIN_MS + 3);
-                JSONArray closed = dropLastIfForming(fetchCandlesPaged(pair, "1", 1, minutes));
-                String result = null;
-                double exitPx = 0;
-                for (int i = 0; closed != null && i < closed.length(); i++) {
-                    JSONObject c = closed.getJSONObject(i);
-                    if (candleTimeMs(c) < firstFullMin) continue;
-                    double hi = c.getDouble("high"), lo = c.getDouble("low");
-                    boolean slHit = p.isLong ? lo <= p.sl : hi >= p.sl;
-                    boolean tpHit = p.isLong ? hi >= p.tp : lo <= p.tp;
-                    if (slHit) { result = "SL"; exitPx = p.sl; break; }        // SL first when both touch in one candle (conservative)
-                    if (tpHit) { result = "TP"; exitPx = p.tp; break; }
-                }
-                if (result == null && now - p.openedMs > PAPER_MAX_HOLD_MS) {
-                    double px = getLastPrice(pair);
-                    result = "TIMEOUT";
-                    exitPx = px > 0 ? px : p.entry;
-                }
-                if (result != null) {
-                    logPaperClosed(pair, p, result, exitPx);
-                    it.remove();
-                }
-            } catch (Exception e) {
-                System.err.println("updatePaperTrades " + pair + ": " + e.getMessage());
-            }
-        }
-    }
-
-    private static synchronized void logPaperClosed(String pair, PaperTrade p, String result, double exitPx) {
-        double risk = Math.abs(p.entry - p.sl);
-        double move = p.isLong ? exitPx - p.entry : p.entry - exitPx;
-        double r = risk > 0 ? move / risk : 0;
-        long heldMin = (System.currentTimeMillis() - p.openedMs) / 60_000L;
-        System.out.printf("[PAPER-CLOSED] %s %s result=%s entry=%.6f exit=%.6f R=%.2f held=%dmin | %s%n",
-                pair, p.isLong ? "LONG" : "SHORT", result, p.entry, exitPx, r, heldMin, p.ctx);
-        if (!LOG_TRADES_CSV) return;
-        try {
-            File f = new File(PAPER_LOG_FILE);
-            boolean fresh = !f.exists();
-            try (PrintWriter pw = new PrintWriter(new FileWriter(f, true))) {
-                if (fresh) pw.println("closed_utc,pair,direction,result,entry,sl,tp,exit_price,r_multiple,held_min,context");
-                pw.printf("%s,%s,%s,%s,%.8f,%.8f,%.8f,%.8f,%.2f,%d,\"%s\"%n", Instant.now(), pair,
-                        p.isLong ? "LONG" : "SHORT", result, p.entry, p.sl, p.tp, exitPx, r, heldMin, p.ctx);
-            }
-        } catch (Exception e) {
-            System.err.println("paper log write failed: " + e.getMessage());
-        }
-    }
-
-    // =========================================================================
-    // LIVE order execution — limit order, ACTUAL average fill, partial-fill handling,
-    // SL/TP computed from the average fill, exchange-side protection that must be confirmed.
-    // =========================================================================
-    private static boolean executeEntry(String pair, boolean isLong, DevResult dev, String ctx, Set<String> active) {
+    private static boolean executeEntry(String pair, boolean trendUp, double swing1m, double atr1, double atr5,
+                                        String ctx, Set<String> active) {
         try {
             double currentPrice = getLastPrice(pair);
-            String cancel = recheckDeveloping(isLong, dev, currentPrice, System.currentTimeMillis());
-            if (cancel != null) {
-                System.out.println("SIGNAL CANCELLED - " + pair + " - " + cancel);
-                return false;
-            }
+            if (currentPrice <= 0) return false;
             double tickSize = getTickSize(pair);
-            SlTp pre = computeFixedSlTp(isLong, currentPrice, tickSize);
+
+            SlTp pre = computeSlTp(trendUp, currentPrice, swing1m, atr1, atr5, tickSize);
             if (!pre.ok) {
                 System.out.println("SKIP - " + pair + " - " + pre.reason);
                 return false;
             }
-            double rawQty = FIXED_MARGIN / (currentPrice * USDT_INR_RATE);
-            QtyResult q = sizeQuantity(rawQty, currentPrice, INTEGER_QTY_PAIRS.contains(pair), instrumentCache.get(pair));
-            if (q.qty <= 0) {
-                System.out.println("SKIP - " + pair + " - " + q.reason);
+            double qty = calcQuantity(currentPrice, pair, pre.risk);
+            if (qty <= 0) {
+                System.out.println("SKIP - " + pair + " - Invalid quantity");
                 return false;
             }
-            double qty = q.qty;
 
-            System.out.println("\n==== " + pair + " — " + (isLong ? "LONG" : "SHORT") + " (counter-Supertrend) ====");
-            System.out.printf("  Price=%.6f preSL=%.6f preTP=%.6f | Qty=%.6f Lev=%dx%n", currentPrice, pre.sl, pre.tp, qty, LEVERAGE);
+            System.out.println("\n==== " + pair + " — " + (trendUp ? "LONG" : "SHORT") + " (15M/5M/1M scalp) ====");
+            System.out.printf("  Price=%.6f swing1M=%.6f ATR1=%.6f ATR5=%.6f preSL=%.6f preTP=%.6f SL%%=%.2f | Qty=%.4f Lev=%dx%n",
+                    currentPrice, swing1m, atr1, atr5, pre.sl, pre.tp, pre.slPercent, qty, LEVERAGE);
 
-            String side = isLong ? "buy" : "sell";
+            String side = trendUp ? "buy" : "sell";
             JSONObject orderResp = placeFuturesOrder(side, pair, qty, LEVERAGE,
                     "email_notification", "isolated", "INR", currentPrice);
             if (orderResp == null || !orderResp.has("id")) {
-                System.out.println("  Order failed/rejected: " + orderResp);
+                System.out.println("  Order failed: " + orderResp);
                 return false;
             }
-            String orderId = orderResp.getString("id");
-            System.out.println("  Order placed! id=" + orderId);
+            System.out.println("  Order placed! id=" + orderResp.getString("id"));
             lastTradeTime.put(pair, System.currentTimeMillis());
 
-            double entry = getEntryPrice(pair, orderId);
+            double entry = getEntryPrice(pair, orderResp.getString("id"));
             if (entry <= 0) {
-                // Never leave a live limit order behind: cancel it, then check whether it filled in the meantime.
-                System.out.println("  Entry not confirmed within window — cancelling unfilled limit order " + orderId);
-                boolean cancelled = cancelOrder(orderId);
-                sleepMs(CANCEL_VERIFY_DELAY_MS);
-                JSONObject posAfter = findPosition(pair);
-                double avg = posAfter == null ? 0 : posAfter.optDouble("avg_price", 0);
-                if (avg <= 0) {
-                    if (cancelled) {
-                        System.out.println("  Unfilled order cancelled — no position opened for " + pair);
-                        lastTradeTime.remove(pair);
-                    } else {
-                        System.out.println("  WARNING: cancel of order " + orderId + " for " + pair
-                                + " NOT confirmed — it may still be LIVE on the exchange, check manually");
-                    }
-                    return false;
-                }
-                System.out.println("  Order filled before the cancel took effect — continuing with fill price " + avg);
-            }
-
-            // Partial fill: stop the remainder from filling later at a different price, then use the FINAL average price.
-            JSONObject pos = findPosition(pair);
-            double filledQty = pos == null ? 0 : Math.abs(pos.optDouble("active_pos", 0));
-            if (isPartialFill(qty, filledQty)) {
-                System.out.printf("  PARTIAL FILL: requested=%.6f filled=%.6f — cancelling remainder%n", qty, filledQty);
-                cancelOrder(orderId);
-                sleepMs(CANCEL_VERIFY_DELAY_MS);
-                pos = findPosition(pair);
-                filledQty = pos == null ? 0 : Math.abs(pos.optDouble("active_pos", 0));
-            }
-            double avgEntry = pos == null ? 0 : pos.optDouble("avg_price", 0);
-            if (avgEntry <= 0) {
-                System.out.println("  Could not read the average entry price — safety sweep will protect the position");
+                System.out.println("  Could not confirm entry within window — TP/SL handled by safety sweep");
                 active.add(pair);
                 return true;
             }
-            System.out.printf("  Entry confirmed: avg=%.6f filledQty=%.6f (requested %.6f)%n", avgEntry, filledQty, qty);
+            System.out.printf("  Entry confirmed: %.6f%n", entry);
 
-            SlTp fin = computeFixedSlTp(isLong, avgEntry, tickSize);
-            String posId = pos.optString("id", null);
-            if (posId == null) posId = getPositionId(pair);
+            SlTp fin = computeSlTp(trendUp, entry, swing1m, atr1, atr5, tickSize);
             if (!fin.ok) {
-                System.out.println("  Cannot compute SL/TP from the fill price (" + fin.reason + ") — closing the position");
-                if (posId == null || !closePosition(posId)) System.out.println("  CRITICAL: position " + pair + " is open WITHOUT protection — close it manually");
-                return false;
+                System.out.println("SKIP-post-fill - " + pair + " - " + fin.reason
+                        + " at actual fill price; closing not automated here — check position manually");
+                active.add(pair);
+                return true;
             }
-            System.out.println("[ENTRY] " + pair + " Side=" + (isLong ? "LONG" : "SHORT"));
-            System.out.printf("  Entry=%.6f SL=%.6f TP=%.6f Risk=%.6f SL%%=%.2f TP%%=%.2f%n",
-                    avgEntry, fin.sl, fin.tp, fin.risk, FIXED_SL_PERCENT, FIXED_TP_PERCENT);
+            System.out.println("[ENTRY] " + pair + " Side=" + (trendUp ? "LONG" : "SHORT"));
+            System.out.printf("  Entry=%.6f SL=%.6f TP=%.6f Risk=%.6f RR=%.2f SL%%=%.2f Qty=%.4f%n",
+                    entry, fin.sl, fin.tp, fin.risk, TARGET_RR, fin.slPercent, qty);
 
-            if (posId == null) {
+            String posId = getPositionId(pair);
+            if (posId != null) {
+                setTpSlWithRetry(posId, fin.tp, fin.sl, pair);
+            } else {
                 System.out.println("  Position ID not found after retries — safety sweep will handle it");
-            } else if (!setTpSlWithRetry(posId, fin.tp, fin.sl, pair) && !stopLossPresent(pair)) {
-                System.out.println("  SL protection could NOT be established — closing the position immediately");
-                if (!closePosition(posId)) System.out.println("  CRITICAL: position " + pair + " is open WITHOUT stop loss — close it manually");
-                return false;
             }
             TradeInfo trade = new TradeInfo();
-            trade.isLong = isLong; trade.entry = avgEntry; trade.sl = fin.sl; trade.tp = fin.tp;
+            trade.isLong = trendUp; trade.entry = entry; trade.sl = fin.sl; trade.tp = fin.tp;
             trade.initialSl = fin.sl; trade.risk = fin.risk;
-            trade.maxPrice = avgEntry; trade.minPrice = avgEntry;
+            trade.maxPrice = entry; trade.minPrice = entry;
             trade.openedMs = System.currentTimeMillis();
             trade.ctx = ctx;
             tradeState.put(pair, trade);
@@ -1024,49 +973,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             return true;
         } catch (Exception e) {
             System.err.println("executeEntry " + pair + ": " + e.getMessage());
-            return false;
-        }
-    }
-
-    // Cancels an open futures order (endpoint: orders/cancel with timestamp + id). Verify the response format once on a
-    // real unfilled order. Cancelling an already-filled order returns an error, which callers tolerate.
-    private static boolean cancelOrder(String orderId) {
-        for (int attempt = 1; attempt <= CANCEL_MAX_RETRIES; attempt++) {
-            try {
-                JSONObject body = new JSONObject();
-                body.put("timestamp", Instant.now().toEpochMilli());
-                body.put("id", orderId);
-                String resp = authPost(BASE_URL + "/exchange/v1/derivatives/futures/orders/cancel", body.toString());
-                System.out.println("  Cancel response (attempt " + attempt + "/" + CANCEL_MAX_RETRIES + "): " + resp);
-                if (!isErrorResponse(resp)) return true;
-            } catch (Exception e) {
-                System.err.println("cancelOrder attempt " + attempt + ": " + e.getMessage());
-            }
-            sleepMs(CANCEL_RETRY_DELAY_MS);
-        }
-        return false;
-    }
-
-    // Emergency exit used only when protection cannot be established (endpoint: positions/exit with timestamp + id).
-    private static boolean closePosition(String posId) {
-        try {
-            JSONObject body = new JSONObject();
-            body.put("timestamp", Instant.now().toEpochMilli());
-            body.put("id", posId);
-            String resp = authPost(BASE_URL + "/exchange/v1/derivatives/futures/positions/exit", body.toString());
-            System.out.println("  Emergency close response: " + resp);
-            return !isErrorResponse(resp);
-        } catch (Exception e) {
-            System.err.println("closePosition: " + e.getMessage());
-            return false;
-        }
-    }
-
-    private static boolean stopLossPresent(String pair) {
-        try {
-            JSONObject p = findPosition(pair);
-            return p != null && p.optDouble("stop_loss_trigger", 0) > 0;
-        } catch (Exception e) {
             return false;
         }
     }
@@ -1088,7 +994,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         if (lastPx <= 0 || t.risk <= 0) return "UNKNOWN";
         double dTp = Math.abs(lastPx - t.tp), dSl = Math.abs(lastPx - t.sl);
         if (Math.min(dTp, dSl) > 0.35 * t.risk) return "OTHER(manual/liquidation?)";
-        return dTp < dSl ? "TP(approx)" : "SL(approx)";
+        if (dTp < dSl) return "TP(approx)";
+        return (t.sl != t.initialSl) ? "TRAIL_SL(approx)" : "SL(approx)";
     }
 
     static double[] mfeMaeR(TradeInfo t) {
@@ -1119,15 +1026,49 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         }
     }
 
-    // Tracks MFE/MAE for open trades (fixed SL/TP stay on the exchange; nothing is modified here).
+    // Tracks MFE/MAE for open trades and (optionally) applies breakeven / trailing.
     private static void manageOpenTrades(Set<String> active) {
         for (String pair : active) {
-            TradeInfo t = tradeState.get(pair);
-            if (t == null || t.risk <= 0) continue;
-            double px = getLastPrice(pair);
-            if (px <= 0) continue;
-            t.maxPrice = Math.max(t.maxPrice, px);
-            t.minPrice = Math.min(t.minPrice, px);
+            try {
+                TradeInfo t = tradeState.get(pair);
+                if (t == null || t.risk <= 0) continue;
+                double px = getLastPrice(pair);
+                if (px <= 0) continue;
+                t.maxPrice = Math.max(t.maxPrice, px);
+                t.minPrice = Math.min(t.minPrice, px);
+                if (!ENABLE_BREAKEVEN && !ENABLE_TRAILING) continue;
+                if (t.modifyFails >= SL_MODIFY_MAX_FAILS) continue;
+
+                double atr5 = 0;
+                if (ENABLE_TRAILING) {
+                    JSONArray c5 = dropLastIfForming(fetchCandlesPaged(pair, "5", 5, 41));
+                    if (c5 != null && c5.length() > ATR_PERIOD + 2)
+                        atr5 = calcATR(extractHighs(c5), extractLows(c5), extractCloses(c5), ATR_PERIOD);
+                }
+                double tick = getTickSize(pair);
+                double newSl = managedSl(t.isLong, t.entry, t.risk, t.sl, px, atr5, ENABLE_BREAKEVEN, ENABLE_TRAILING);
+                newSl = roundToTick(newSl, tick);
+                if (t.isLong ? newSl <= t.sl : newSl >= t.sl) continue;
+
+                JSONObject pos = findPosition(pair);
+                String posId = pos == null ? null : pos.optString("id", null);
+                if (posId == null) continue;
+                System.out.printf("  [MANAGE] %s moving SL %.6f -> %.6f (price=%.6f)%n", pair, t.sl, newSl, px);
+                setTpSl(posId, t.tp, newSl, pair);
+                TimeUnit.MILLISECONDS.sleep(TPSL_RETRY_DELAY_MS);
+                JSONObject chk = findPosition(pair);
+                double exSl = chk == null ? 0 : chk.optDouble("stop_loss_trigger", 0);
+                if (exSl > 0 && Math.abs(exSl - newSl) <= 2 * tick) {
+                    t.sl = newSl;
+                    System.out.println("  [MANAGE] " + pair + " SL update confirmed on exchange");
+                } else {
+                    t.modifyFails++;
+                    System.out.println("  [MANAGE] WARNING " + pair + " SL update NOT confirmed (exchange SL=" + exSl
+                            + ", fails=" + t.modifyFails + "/" + SL_MODIFY_MAX_FAILS + ")");
+                }
+            } catch (Exception e) {
+                System.err.println("manageOpenTrades " + pair + ": " + e.getMessage());
+            }
         }
     }
 
@@ -1156,13 +1097,24 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 if (trade != null && trade.sl > 0 && trade.tp > 0) {
                     sl = trade.sl; tp = trade.tp;
                 } else {
-                    SlTp fb = computeFixedSlTp(isLong, avgPrice, tick);
-                    if (!fb.ok) {
-                        System.out.println("  [SWEEP] " + pair + " — cannot compute fixed SL/TP: " + fb.reason);
-                        continue;
+                    System.out.println("  [SWEEP] " + pair + " — no recorded trade state (likely restart); computing one-time fallback");
+                    JSONArray c1 = dropLastIfForming(fetchCandlesPaged(pair, "1", 1, 41));
+                    JSONArray c5 = dropLastIfForming(fetchCandlesPaged(pair, "5", 5, 61));
+                    SlTp fb = null;
+                    if (c1 != null && c5 != null && c1.length() >= ENTRY_MIN_BARS_1M && c5.length() >= 40) {
+                        double[] h1 = extractHighs(c1), l1 = extractLows(c1), k1 = extractCloses(c1);
+                        double atr1 = calcATR(h1, l1, k1, ATR_PERIOD);
+                        double atr5 = calcATR(extractHighs(c5), extractLows(c5), extractCloses(c5), ATR_PERIOD);
+                        double swing = isLong ? recentLow(l1, SWING_LOOKBACK_1M) : recentHigh(h1, SWING_LOOKBACK_1M);
+                        fb = computeSlTp(isLong, avgPrice, swing, atr1, atr5, tick);
                     }
-                    sl = fb.sl; tp = fb.tp;
-                    System.out.println("  [SWEEP] " + pair + " — no recorded trade state (likely restart); using fixed % from average entry");
+                    if (fb == null || !fb.ok) {
+                        sl = isLong ? avgPrice * (1 - MAX_SL_PERCENT / 100.0) : avgPrice * (1 + MAX_SL_PERCENT / 100.0);
+                        tp = isLong ? avgPrice + TARGET_RR * (avgPrice - sl) : avgPrice - TARGET_RR * (sl - avgPrice);
+                        System.out.println("  [SWEEP] structural SL unavailable for " + pair + " — using MAX_SL_PERCENT hard cap fallback");
+                    } else {
+                        sl = fb.sl; tp = fb.tp;
+                    }
                 }
                 if (slTrig > 0) sl = slTrig;
                 if (tpTrig > 0) tp = tpTrig;
@@ -1192,7 +1144,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     private static boolean setTpSlWithRetry(String posId, double tp, double sl, String pair) {
         for (int attempt = 1; attempt <= TPSL_MAX_RETRIES; attempt++) {
             setTpSl(posId, tp, sl, pair);
-            sleepMs(TPSL_RETRY_DELAY_MS);
+            try { TimeUnit.MILLISECONDS.sleep(TPSL_RETRY_DELAY_MS); } catch (InterruptedException ignored) {}
             try {
                 JSONObject pos = findPosition(pair);
                 if (pos != null && pos.optDouble("take_profit_trigger", 0) > 0
@@ -1251,6 +1203,86 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return atr;
     }
 
+    static double calcATR(double[] hi, double[] lo, double[] cl, int period) {
+        if (hi.length < period + 1) return 0;
+        double[] tr = new double[hi.length];
+        tr[0] = hi[0] - lo[0];
+        for (int i = 1; i < hi.length; i++)
+            tr[i] = Math.max(hi[i] - lo[i], Math.max(Math.abs(hi[i] - cl[i-1]), Math.abs(lo[i] - cl[i-1])));
+        double atr = 0;
+        for (int i = 0; i < period; i++) atr += tr[i];
+        atr /= period;
+        for (int i = period; i < hi.length; i++) atr = (atr*(period-1)+tr[i])/period;
+        return atr;
+    }
+
+    // Wilder ADX. Returns {ADX, +DI, -DI}, or null if there is not enough data.
+    static double[] calcADX(double[] hi, double[] lo, double[] cl, int period) {
+        int n = hi.length;
+        if (n < period * 2 + 2) return null;
+        double trS = 0, pdmS = 0, mdmS = 0;
+        for (int i = 1; i <= period; i++) {
+            double up = hi[i] - hi[i - 1], dn = lo[i - 1] - lo[i];
+            pdmS += (up > dn && up > 0) ? up : 0;
+            mdmS += (dn > up && dn > 0) ? dn : 0;
+            trS  += Math.max(hi[i] - lo[i], Math.max(Math.abs(hi[i] - cl[i - 1]), Math.abs(lo[i] - cl[i - 1])));
+        }
+        double adx = 0, dxSum = 0, lastPdi = 0, lastMdi = 0;
+        int dxCount = 0;
+        for (int i = period + 1; i < n; i++) {
+            double up = hi[i] - hi[i - 1], dn = lo[i - 1] - lo[i];
+            double pdm = (up > dn && up > 0) ? up : 0;
+            double mdm = (dn > up && dn > 0) ? dn : 0;
+            double tr  = Math.max(hi[i] - lo[i], Math.max(Math.abs(hi[i] - cl[i - 1]), Math.abs(lo[i] - cl[i - 1])));
+            trS  = trS  - trS  / period + tr;
+            pdmS = pdmS - pdmS / period + pdm;
+            mdmS = mdmS - mdmS / period + mdm;
+            double pdi = trS > 0 ? 100.0 * pdmS / trS : 0;
+            double mdi = trS > 0 ? 100.0 * mdmS / trS : 0;
+            double dx  = (pdi + mdi) > 0 ? 100.0 * Math.abs(pdi - mdi) / (pdi + mdi) : 0;
+            lastPdi = pdi; lastMdi = mdi;
+            dxCount++;
+            if (dxCount <= period) {
+                dxSum += dx;
+                if (dxCount == period) adx = dxSum / period;
+            } else {
+                adx = (adx * (period - 1) + dx) / period;
+            }
+        }
+        if (dxCount < period) return null;
+        return new double[]{adx, lastPdi, lastMdi};
+    }
+
+    // Wilder RSI on the last value. Returns 50 if there is not enough data.
+    static double calcRSI(double[] cl, int period) {
+        int n = cl.length;
+        if (n < period + 1) return 50;
+        double gain = 0, loss = 0;
+        for (int i = 1; i <= period; i++) {
+            double d = cl[i] - cl[i - 1];
+            if (d >= 0) gain += d; else loss -= d;
+        }
+        gain /= period; loss /= period;
+        for (int i = period + 1; i < n; i++) {
+            double d = cl[i] - cl[i - 1];
+            double g = d > 0 ? d : 0, l = d < 0 ? -d : 0;
+            gain = (gain * (period - 1) + g) / period;
+            loss = (loss * (period - 1) + l) / period;
+        }
+        if (loss == 0) return gain == 0 ? 50 : 100;
+        double rs = gain / loss;
+        return 100.0 - 100.0 / (1.0 + rs);
+    }
+
+    // Average of the `period` values BEFORE index `endExclusive` (the current candle is excluded).
+    static double smaBefore(double[] v, int endExclusive, int period) {
+        int start = endExclusive - period;
+        if (start < 0) return 0;
+        double s = 0;
+        for (int i = start; i < endExclusive; i++) s += v[i];
+        return s / period;
+    }
+
     static double calcEMA(double[] d, int period) {
         if (d.length < period) return 0;
         double k = 2.0 / (period + 1), ema = 0;
@@ -1258,6 +1290,21 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         ema /= period;
         for (int i = period; i < d.length; i++) ema = d[i] * k + ema * (1 - k);
         return ema;
+    }
+
+    // EMA value at every bar (entries before index period-1 are set to the first valid EMA).
+    static double[] calcEMASeries(double[] d, int period) {
+        double[] out = new double[d.length];
+        if (d.length < period) return out;
+        double k = 2.0 / (period + 1), ema = 0;
+        for (int i = 0; i < period; i++) ema += d[i];
+        ema /= period;
+        for (int i = 0; i < period; i++) out[i] = ema;
+        for (int i = period; i < d.length; i++) {
+            ema = d[i] * k + ema * (1 - k);
+            out[i] = ema;
+        }
+        return out;
     }
 
     private static BigDecimal roundToTickBD(double price, double tick) {
@@ -1279,6 +1326,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         for (int i = 0; i < a.length(); i++) o[i] = a.getJSONObject(i).getDouble("close");
         return o;
     }
+    static double[] extractOpens(JSONArray a) {
+        double[] o = new double[a.length()];
+        for (int i = 0; i < a.length(); i++) o[i] = a.getJSONObject(i).getDouble("open");
+        return o;
+    }
     static double[] extractHighs(JSONArray a) {
         double[] o = new double[a.length()];
         for (int i = 0; i < a.length(); i++) o[i] = a.getJSONObject(i).getDouble("high");
@@ -1287,6 +1339,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static double[] extractLows(JSONArray a) {
         double[] o = new double[a.length()];
         for (int i = 0; i < a.length(); i++) o[i] = a.getJSONObject(i).getDouble("low");
+        return o;
+    }
+    static double[] extractVolumes(JSONArray a) {
+        double[] o = new double[a.length()];
+        for (int i = 0; i < a.length(); i++) o[i] = a.getJSONObject(i).optDouble("volume", 0);
         return o;
     }
 
@@ -1311,9 +1368,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             }
             lastCacheUpdate = now;
             System.out.println("Instruments cached: " + instrumentCache.size());
-            if (!instrumentCache.isEmpty())
-                System.out.println("Instrument fields (verify quantity_increment/min_quantity/min_notional exist): "
-                        + instrumentCache.values().iterator().next().keySet());
         } catch (Exception e) {
             System.err.println("initInstrumentCache: " + e.getMessage());
         }
@@ -1432,7 +1486,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             } catch (Exception e) {
                 System.err.println("getPositionId attempt " + attempt + ": " + e.getMessage());
             }
-            sleepMs(POSITION_ID_RETRY_DELAY_MS);
+            try { TimeUnit.MILLISECONDS.sleep(POSITION_ID_RETRY_DELAY_MS); } catch (InterruptedException ignored) {}
         }
         return null;
     }
@@ -1520,144 +1574,5 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     public static String generateHmacSHA256(String secret, String payload) {
         return sign(payload);
-    }
-
-    // =========================================================================
-    // OFFLINE SELF-TESTS (no network, no API keys):  --selftest
-    // =========================================================================
-    private static int testsRun = 0, testsFailed = 0;
-
-    private static void check(String name, boolean cond) {
-        testsRun++;
-        if (!cond) testsFailed++;
-        System.out.println((cond ? "  PASS  " : "  FAIL  ") + name);
-    }
-
-    private static JSONObject candle(long t, double o, double h, double l, double c) {
-        JSONObject j = new JSONObject();
-        j.put("time", t); j.put("open", o); j.put("high", h); j.put("low", l); j.put("close", c); j.put("volume", 1.0);
-        return j;
-    }
-
-    // 5M candles ending at `boundary - 5min`. path(i) gives the close of candle i (0..n-1); candle opens at the previous close.
-    private static JSONArray series5(long boundary, int n, java.util.function.IntToDoubleFunction path) {
-        JSONArray a = new JSONArray();
-        double prev = path.applyAsDouble(0);
-        for (int i = 0; i < n; i++) {
-            long t = boundary - (long) (n - i) * FIVE_MIN_MS;
-            double c = path.applyAsDouble(i);
-            a.put(candle(t, prev, Math.max(prev, c) + 0.02, Math.min(prev, c) - 0.02, c));
-            prev = c;
-        }
-        return a;
-    }
-
-    static boolean selfTest() {
-        testsRun = 0; testsFailed = 0;
-        long boundary = (1_760_000_000_000L / (12 * HOUR_MS)) * (12 * HOUR_MS);   // multiple of 1H,2H,3H,4H
-        long now = boundary + 20_000L;
-        int n = HTF_FETCH_5M_BARS;
-        int tail = 24;                                                             // last 2 hours move against the trend
-
-        System.out.println("[Test] LONG setup: all Supertrend RED, closed 1H/2H GREEN");
-        JSONArray down = series5(boundary, n, i -> i < n - tail ? 200.0 - 100.0 * i / (n - tail) : 100.0 + 0.6 * (i - (n - tail) + 1) / tail);
-        HtfState hl = evaluateHtf(down, now);
-        check("HTF valid", hl.valid);
-        check("1H..4H Supertrend all RED", !hl.stGreen[0] && !hl.stGreen[1] && !hl.stGreen[2] && !hl.stGreen[3]);
-        check("closed 1H and 2H candles GREEN", hl.closedColour[0] == 1 && hl.closedColour[1] == 1);
-        check("side = LONG candidate", hl.side == 1);
-
-        System.out.println("[Test] SHORT setup: all Supertrend GREEN, closed 1H/2H RED");
-        JSONArray up = series5(boundary, n, i -> i < n - tail ? 100.0 + 100.0 * i / (n - tail) : 200.0 - 0.6 * (i - (n - tail) + 1) / tail);
-        HtfState hs = evaluateHtf(up, now);
-        check("1H..4H Supertrend all GREEN", hs.valid && hs.stGreen[0] && hs.stGreen[1] && hs.stGreen[2] && hs.stGreen[3]);
-        check("closed 1H and 2H candles RED", hs.closedColour[0] == -1 && hs.closedColour[1] == -1);
-        check("side = SHORT candidate", hs.side == -1);
-
-        System.out.println("[Test] No setup: trend simply continues (closed 1H/2H candles agree with Supertrend)");
-        HtfState hn = evaluateHtf(series5(boundary, n, i -> 100.0 + 100.0 * i / n), now);
-        check("no side", hn.valid && hn.side == 0);
-
-        System.out.println("[Test] Incomplete candle: newest 5M candle missing -> latest 1H bucket incomplete");
-        JSONArray cut = new JSONArray();
-        for (int i = 0; i < down.length() - 1; i++) cut.put(down.getJSONObject(i));
-        HtfState hi2 = evaluateHtf(cut, now);
-        check("rejected (not valid)", !hi2.valid && hi2.reason.contains("latest closed candle"));
-
-        System.out.println("[Test] Candle aggregation (complete buckets only, time-aligned)");
-        long b15 = (boundary / FIFTEEN_MIN_MS) * FIFTEEN_MIN_MS;
-        JSONArray five = new JSONArray();
-        five.put(candle(b15 - FIVE_MIN_MS, 1, 2, 0.5, 1.5));                         // belongs to an incomplete earlier bucket
-        for (int i = 0; i < 3; i++) five.put(candle(b15 + i * FIVE_MIN_MS, 10 + i, 20 + i, 5 + i, 11 + i));
-        JSONArray agg = aggregateByTime(five, FIFTEEN_MIN_MS, FIVE_MIN_MS, 0L);
-        check("only the complete 15M bucket kept", agg != null && agg.length() == 1);
-        check("OHLC merged correctly", agg != null && agg.getJSONObject(0).getDouble("open") == 10
-                && agg.getJSONObject(0).getDouble("close") == 13 && agg.getJSONObject(0).getDouble("high") == 22
-                && agg.getJSONObject(0).getDouble("low") == 5);
-
-        System.out.println("[Test] Developing candle colour + candle-colour reversal before entry");
-        long nowDev = boundary + 2 * HOUR_MS + 40_000L;
-        long s3 = alignedStart(nowDev, 3 * HOUR_MS, 0), s4 = alignedStart(nowDev, 4 * HOUR_MS, 0);
-        JSONArray rawDev = new JSONArray();
-        for (long t = alignedStart(nowDev, FIVE_MIN_MS, 0) - 6 * HOUR_MS; t <= alignedStart(nowDev, FIVE_MIN_MS, 0); t += FIVE_MIN_MS)
-            rawDev.put(candle(t, 100, 101, 99, 100));
-        DevResult dUp = evalDeveloping(rawDev, nowDev, 101.0);
-        check("price above both opens -> GREEN/GREEN", dUp.ok && dUp.col3 == 1 && dUp.col4 == 1);
-        check("LONG matches GREEN/GREEN, SHORT does not", devMatches(dUp.col3, dUp.col4, true) && !devMatches(dUp.col3, dUp.col4, false));
-        check("re-check passes while colours hold", recheckDeveloping(true, dUp, 100.5, nowDev + 30_000L) == null);
-        check("re-check cancels when price falls below the open", recheckDeveloping(true, dUp, 99.5, nowDev + 30_000L) != null);
-        check("re-check cancels when the 3H/4H bucket rolled over", recheckDeveloping(true, dUp, 101.0, s3 + 3 * HOUR_MS + 5_000L) != null);
-        check("equal price (DOJI) is not GREEN or RED", colourOf(100, 100) == 0 && !devMatches(0, 1, true));
-        JSONArray gap = new JSONArray();
-        for (int i = 0; i < rawDev.length(); i++) if (candleTimeMs(rawDev.getJSONObject(i)) != s4) gap.put(rawDev.getJSONObject(i));
-        check("missing 5M candle at the 4H open -> rejected", !evalDeveloping(gap, nowDev, 101.0).ok);
-
-        System.out.println("[Test] 5M swing breakout (closed candles, fresh break only)");
-        double[] hiL = {5, 6, 7, 9, 7, 6, 5, 5.5, 5.2, 5.1, 5.3, 9.5};
-        double[] clL = {5, 5.5, 6.5, 8.5, 6.5, 5.5, 5, 5.2, 5.1, 5.0, 5.2, 9.2};
-        double[] loL = new double[hiL.length];
-        for (int i = 0; i < hiL.length; i++) loL[i] = hiL[i] - 0.5;
-        Breakout bl = findBreakout(hiL, loL, clL, true, 2, 10);
-        check("LONG: close above confirmed swing high (9.0)", bl.ok && Math.abs(bl.level - 9.0) < 1e-9);
-        double[] clNo = clL.clone(); clNo[clNo.length - 1] = 8.9;
-        check("LONG: close below the swing high -> no breakout", !findBreakout(hiL, loL, clNo, true, 2, 10).ok);
-        double[] clOld = clL.clone(); clOld[7] = 9.1;
-        check("LONG: level already broken earlier -> not fresh", !findBreakout(hiL, loL, clOld, true, 2, 10).ok);
-        double[] hiS = new double[hiL.length], loS = new double[hiL.length], clS = new double[hiL.length];
-        for (int i = 0; i < hiL.length; i++) { hiS[i] = 20 - loL[i]; loS[i] = 20 - hiL[i]; clS[i] = 20 - clL[i]; }
-        Breakout bs = findBreakout(hiS, loS, clS, false, 2, 10);
-        check("SHORT: close below confirmed swing low (11.0)", bs.ok && Math.abs(bs.level - 11.0) < 1e-9);
-
-        System.out.println("[Test] Fixed SL / TP from the actual average entry");
-        SlTp l = computeFixedSlTp(true, 100.0, 0.01), s = computeFixedSlTp(false, 100.0, 0.01);
-        check("LONG SL=99.00 TP=101.20", l.ok && Math.abs(l.sl - 99.0) < 1e-9 && Math.abs(l.tp - 101.2) < 1e-9);
-        check("SHORT SL=101.00 TP=98.80", s.ok && Math.abs(s.sl - 101.0) < 1e-9 && Math.abs(s.tp - 98.8) < 1e-9);
-        SlTp avg = computeFixedSlTp(true, 102.5, 0.5);
-        check("tick rounding keeps SL/TP on the correct side", avg.ok && avg.sl < 102.5 && avg.tp > 102.5);
-
-        System.out.println("[Test] Duplicate signal protection");
-        Map<String, Long> reg = new HashMap<>();
-        check("first signal accepted", registerSignal(reg, "B-BTC_USDT|LONG", 1000L));
-        check("same candle, same direction rejected", !registerSignal(reg, "B-BTC_USDT|LONG", 1000L));
-        check("next 5M candle accepted", registerSignal(reg, "B-BTC_USDT|LONG", 1300000L));
-        check("other direction is tracked separately", registerSignal(reg, "B-BTC_USDT|SHORT", 1000L));
-
-        System.out.println("[Test] Quantity precision / minimum size validation");
-        JSONObject inst = new JSONObject("{\"quantity_increment\":0.1,\"min_quantity\":1,\"min_notional\":5}");
-        check("12.34 floors to 12.3", Math.abs(sizeQuantity(12.34, 100, false, inst).qty - 12.3) < 1e-9);
-        check("0.57 rejected (below min quantity)", sizeQuantity(0.57, 100, false, inst).qty == 0);
-        check("notional below minimum rejected", sizeQuantity(1.0, 1.0, false, inst).qty == 0);
-        check("integer-only pair floors to whole units", sizeQuantity(7.9, 1, true, null).qty == 7.0);
-        check("quantity rounding to 0 rejected", sizeQuantity(0.004, 1, false, null).qty == 0);
-
-        System.out.println("[Test] Partial fill + API failure helpers");
-        check("filled 40% of 10 = partial", isPartialFill(10, 4));
-        check("fully filled is not partial", !isPartialFill(10, 10));
-        check("no fill is not 'partial'", !isPartialFill(10, 0));
-        check("error body detected", isErrorResponse("{\"err_code_dcx\":\"x\"}") && isErrorResponse("") && isErrorResponse(null) && isErrorResponse("<html>"));
-        check("normal body accepted", !isErrorResponse("{\"message\":\"success\"}"));
-
-        System.out.println("\nSelf-test: " + (testsRun - testsFailed) + "/" + testsRun + " passed");
-        return testsFailed == 0;
     }
 }
