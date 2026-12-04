@@ -69,21 +69,21 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 3.0;
-    static final double  FIXED_TP_PERCENT = 8.0;
+    static final double  FIXED_SL_PERCENT = 6.0;
+    static final double  FIXED_TP_PERCENT = 10.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
     static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
-    static final double  BREAKEVEN_TRIGGER_PERCENT = 3.0;    // favourable move (% of entry) that activates break-even
+    static final double  BREAKEVEN_TRIGGER_PERCENT = 5.0;    // favourable move (% of entry) that activates break-even
     static final double  PROFIT_LOCK_PERCENT       = 1.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
     static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
-    static final double  TRAIL_ACTIVATION_PERCENT = 3.0;     // trailing starts after price moves this % in profit
+    static final double  TRAIL_ACTIVATION_PERCENT = 5.0;     // trailing starts after price moves this % in profit
     static final double  TRAIL_STEP_PERCENT       = 0.1;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 5_000L; // how often open positions are checked for trailing
     static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
@@ -101,13 +101,13 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
     static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = true;    // hard target: close ALL when NET portfolio profit >= target
-    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 30.0;     // 3.0 / 4.0 / 5.0 ...
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 50.0;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
     static final boolean PORTFOLIO_BREAKEVEN_ENABLED         = true;
-    static final double  PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT = 15.0; // net profit (% of basis) that activates portfolio protection
-    static final double  PORTFOLIO_BREAKEVEN_LOCK_PERCENT    = 10.0; // protected net profit floor (% of basis) once activated. 0 = true breakeven after costs
+    static final double  PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT = 35.0; // net profit (% of basis) that activates portfolio protection
+    static final double  PORTFOLIO_BREAKEVEN_LOCK_PERCENT    = 20.0; // protected net profit floor (% of basis) once activated. 0 = true breakeven after costs
 
     static final boolean PORTFOLIO_TRAILING_ENABLED            = true;
     static final double  PORTFOLIO_TRAILING_ACTIVATION_PERCENT = 15.0;  // trailing starts when the peak net profit reaches this (% of basis)
@@ -116,7 +116,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     static final boolean PORTFOLIO_MAX_LOSS_ENABLED            = false;
     static final double  PORTFOLIO_MAX_LOSS_PERCENT            = 10.0;  // close ALL + pause entries when net loss reaches this (% of basis)
-    static final int     PORTFOLIO_MAX_OPEN_POSITIONS          = 3;    // no new entry above this many open positions (<= 0 disables)
+    static final int     PORTFOLIO_MAX_OPEN_POSITIONS          = 10;    // no new entry above this many open positions (<= 0 disables)
 
     static final long    PORTFOLIO_REENTRY_PAUSE_MS      = 0L; //30_000L;      // cooldown after a successful close-all
     static final long    PORTFOLIO_RISK_PAUSE_MS         = 15L * 60_000L; // entry pause after a PORTFOLIO_RISK_LIMIT exit
@@ -150,7 +150,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     private static final long TICK_CACHE_TTL_MS = 3_600_000L;
 
-    private static final int MAX_OPEN_POSITIONS = 3;
+    private static final int MAX_OPEN_POSITIONS = 10;
 
     private static final int  POSITION_ID_MAX_RETRIES = 15;
     private static final long POSITION_ID_RETRY_DELAY_MS = 1500L;
@@ -159,7 +159,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Capital configuration (unchanged except leverage)
     // =========================================================================
     private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 6;        // was 6
+    private static final int    LEVERAGE     = 3;        // was 6
     static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
