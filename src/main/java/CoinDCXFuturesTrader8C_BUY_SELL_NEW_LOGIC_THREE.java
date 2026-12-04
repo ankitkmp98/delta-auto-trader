@@ -261,15 +261,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     static final boolean TF_1M_ENABLED  = false;
     static final boolean TF_3M_ENABLED  = false;
-    static final boolean TF_5M_ENABLED  = true;
-    static final boolean TF_15M_ENABLED = false;
+    static final boolean TF_5M_ENABLED  = false;
+    static final boolean TF_15M_ENABLED = true;
     static final boolean TF_30M_ENABLED = false;
     static final boolean TF_1H_ENABLED  = false;
     static final boolean TF_2H_ENABLED  = false;
     static final boolean TF_3H_ENABLED  = false;
     static final boolean TF_4H_ENABLED  = false;
 
-    static final String  SETUP_TF = "5M";
+    static final String  SETUP_TF = "15M";
 
     // colour a timeframe SMALLER than SETUP_TF needs.  true  = it must agree with the trade side (SHORT needs RED, LONG needs GREEN)
     //                                                 false = it must show the same colour as the setup timeframe (SHORT needs GREEN, LONG needs RED)
