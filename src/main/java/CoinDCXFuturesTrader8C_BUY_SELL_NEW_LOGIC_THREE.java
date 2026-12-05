@@ -1347,7 +1347,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         r.setupDev = d1;
         r.candleOpen = d1.start;                              // setup-timeframe signal candle id (1H by default)
         r.st1Line = d1.stLine; r.atr1h = d1.atr; r.st1Bull = d1.stBull;
-        int dir = d1.stBull ? 1 : -1;
+        int dir = d1.stBull ? -1 : 1;
         for (Dev f : filters) {
             if (!filterPasses(s, nowMs, price, f, dir, f.tfMs > setupMs, cfg.filterMode)) {
                 fail(r, "stage1", String.format("%s Supertrend %s%s does not allow a %s (%s Supertrend %s)", f.tf, stName(f.stBull),
@@ -1467,7 +1467,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         r.trigReason = tr.trigReason;
         r.trigger = tr.kind;
 
-        r.signal = isLong ? "BUY" : "SELL";
+        r.signal = isLong ? "SELL" : "BUY";
         r.code = "signal";
         r.reason = String.format("%s | %s | 15M EMA9=%.6f EMA21=%.6f momentum[%s] body=%.0f%% structure=%s | 5M %s%s: %s | entry=%.6f ext=%.2fxATR5",
                 summary(r), describeSetup(r.maru), e[0], e[1], r.mom.source, r.mom.bodyRatio * 100, r.mom.structText, tr.kind, tr.idx == L ? "" : " (previous 5M candle)", tr.trigReason, price, tr.ext);
