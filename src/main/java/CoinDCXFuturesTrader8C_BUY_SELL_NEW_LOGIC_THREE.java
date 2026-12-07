@@ -69,8 +69,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 20.0;
-    static final double  FIXED_TP_PERCENT = 30.0;
+    static final double  FIXED_SL_PERCENT = 0.9;
+    static final double  FIXED_TP_PERCENT = 0.6;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
@@ -159,7 +159,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Capital configuration (unchanged except leverage)
     // =========================================================================
     private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 3;        // was 6
+    private static final int    LEVERAGE     = 20;        // was 6
     static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
@@ -279,16 +279,16 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   DEFAULT (1H + 4H on, everything else off, SETUP_TF = 1H) = EXACTLY the behaviour before this change.
     // =========================================================================
     static final boolean TF_1M_ENABLED  = false;
-    static final boolean TF_3M_ENABLED  = false;
+    static final boolean TF_3M_ENABLED  = true;
     static final boolean TF_5M_ENABLED  = true;
     static final boolean TF_15M_ENABLED = false;
     static final boolean TF_30M_ENABLED = false;
-    static final boolean TF_1H_ENABLED  = true;
+    static final boolean TF_1H_ENABLED  = false;
     static final boolean TF_2H_ENABLED  = false;
     static final boolean TF_3H_ENABLED  = false;
     static final boolean TF_4H_ENABLED  = false;
 
-    static final String  SETUP_TF = "1H";
+    static final String  SETUP_TF = "5M";
 
     // colour a timeframe SMALLER than SETUP_TF needs.  true  = it must agree with the trade side (SHORT needs RED, LONG needs GREEN)
     //                                                 false = it must show the same colour as the setup timeframe (SHORT needs GREEN, LONG needs RED)
