@@ -69,7 +69,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 1.5;
+    static final double  FIXED_SL_PERCENT = 1.0;
     static final double  FIXED_TP_PERCENT = 10.0;
 
     // =========================================================================
@@ -1467,7 +1467,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         r.trigReason = tr.trigReason;
         r.trigger = tr.kind;
 
-        r.signal = isLong ? "BUY" : "SELL";
+        r.signal = isLong ? "SELL" : "BUY";
         r.code = "signal";
         r.reason = String.format("%s | %s | 15M EMA9=%.6f EMA21=%.6f momentum[%s] body=%.0f%% structure=%s | 5M %s%s: %s | entry=%.6f ext=%.2fxATR5",
                 summary(r), describeSetup(r.maru), e[0], e[1], r.mom.source, r.mom.bodyRatio * 100, r.mom.structText, tr.kind, tr.idx == L ? "" : " (previous 5M candle)", tr.trigReason, price, tr.ext);
