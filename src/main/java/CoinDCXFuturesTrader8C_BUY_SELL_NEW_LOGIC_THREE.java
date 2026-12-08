@@ -69,7 +69,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 1.5;
+    static final double  FIXED_SL_PERCENT = 0.3;
     static final double  FIXED_TP_PERCENT = 0.15;
 
     // =========================================================================
