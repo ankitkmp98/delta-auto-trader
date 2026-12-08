@@ -70,7 +70,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // (reduced from 10 / 25)
     // =========================================================================
     static final double  FIXED_SL_PERCENT = 1.5;
-    static final double  FIXED_TP_PERCENT = 0.45;
+    static final double  FIXED_TP_PERCENT = 1.5;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
@@ -82,7 +82,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
-    static final boolean TRAILING_ENABLED = false;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
+    static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
     static final double  TRAIL_ACTIVATION_PERCENT = 0.1;     // trailing starts after price moves this % in profit
     static final double  TRAIL_STEP_PERCENT       = 0.1;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 5_000L; // how often open positions are checked for trailing
