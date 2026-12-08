@@ -69,8 +69,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 3.0;
-    static final double  FIXED_TP_PERCENT = 20.0;
+    static final double  FIXED_SL_PERCENT = 1.2;
+    static final double  FIXED_TP_PERCENT = 0.6;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
@@ -280,15 +280,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     static final boolean TF_1M_ENABLED  = false;
     static final boolean TF_3M_ENABLED  = true;
-    static final boolean TF_5M_ENABLED  = false;
-    static final boolean TF_15M_ENABLED = true;
+    static final boolean TF_5M_ENABLED  = true;
+    static final boolean TF_15M_ENABLED = false;
     static final boolean TF_30M_ENABLED = false;
     static final boolean TF_1H_ENABLED  = false;
     static final boolean TF_2H_ENABLED  = false;
     static final boolean TF_3H_ENABLED  = false;
     static final boolean TF_4H_ENABLED  = false;
 
-    static final String  SETUP_TF = "15M";
+    static final String  SETUP_TF = "5M";
 
     // colour a timeframe SMALLER than SETUP_TF needs.  true  = it must agree with the trade side (SHORT needs RED, LONG needs GREEN)
     //                                                 false = it must show the same colour as the setup timeframe (SHORT needs GREEN, LONG needs RED)
