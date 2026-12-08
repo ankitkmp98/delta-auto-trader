@@ -69,15 +69,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 1.0;
-    static final double  FIXED_TP_PERCENT = 0.45;
+    static final double  FIXED_SL_PERCENT = 1.5;
+    static final double  FIXED_TP_PERCENT = 10.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
     static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
     static final double  BREAKEVEN_TRIGGER_PERCENT = 3.0;    // favourable move (% of entry) that activates break-even
-    static final double  PROFIT_LOCK_PERCENT       = 2.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
+    static final double  PROFIT_LOCK_PERCENT       = 1.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
@@ -101,7 +101,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
     static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = true;    // hard target: close ALL when NET portfolio profit >= target
-    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 3.0;     // 3.0 / 4.0 / 5.0 ...
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 10.0;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
@@ -280,15 +280,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     static final boolean TF_1M_ENABLED  = false;
     static final boolean TF_3M_ENABLED  = false;
-    static final boolean TF_5M_ENABLED  = true;
-    static final boolean TF_15M_ENABLED = true;
+    static final boolean TF_5M_ENABLED  = false;
+    static final boolean TF_15M_ENABLED = false;
     static final boolean TF_30M_ENABLED = false;
-    static final boolean TF_1H_ENABLED  = false;
+    static final boolean TF_1H_ENABLED  = true;
     static final boolean TF_2H_ENABLED  = false;
     static final boolean TF_3H_ENABLED  = false;
     static final boolean TF_4H_ENABLED  = false;
 
-    static final String  SETUP_TF = "15M";
+    static final String  SETUP_TF = "1H";
 
     // colour a timeframe SMALLER than SETUP_TF needs.  true  = it must agree with the trade side (SHORT needs RED, LONG needs GREEN)
     //                                                 false = it must show the same colour as the setup timeframe (SHORT needs GREEN, LONG needs RED)
@@ -1524,7 +1524,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         r.trigReason = tr.trigReason;
         r.trigger = tr.kind;
 
-        r.signal = isLong ? "SELL" : "BUY";
+        r.signal = isLong ? "BUY" : "SELL";
         r.code = "signal";
         r.reason = String.format("%s | %s | 15M EMA9=%.6f EMA21=%.6f momentum[%s] body=%.0f%% structure=%s | 5M %s%s: %s | entry=%.6f ext=%.2fxATR5",
                 summary(r), describeSetup(r.maru), e[0], e[1], r.mom.source, r.mom.bodyRatio * 100, r.mom.structText, tr.kind, tr.idx == L ? "" : " (previous 5M candle)", tr.trigReason, price, tr.ext);
