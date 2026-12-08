@@ -69,8 +69,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 1.2;
-    static final double  FIXED_TP_PERCENT = 0.6;
+    static final double  FIXED_SL_PERCENT = 2.0;
+    static final double  FIXED_TP_PERCENT = 6.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
@@ -101,7 +101,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
     static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = true;    // hard target: close ALL when NET portfolio profit >= target
-    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 10.0;     // 3.0 / 4.0 / 5.0 ...
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 5.0;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
