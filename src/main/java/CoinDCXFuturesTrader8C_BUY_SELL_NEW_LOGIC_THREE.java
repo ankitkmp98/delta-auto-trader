@@ -116,7 +116,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     static final boolean PORTFOLIO_MAX_LOSS_ENABLED            = false;
     static final double  PORTFOLIO_MAX_LOSS_PERCENT            = 10.0;  // close ALL + pause entries when net loss reaches this (% of basis)
-    static final int     PORTFOLIO_MAX_OPEN_POSITIONS          = 10;    // no new entry above this many open positions (<= 0 disables)
+    static final int     PORTFOLIO_MAX_OPEN_POSITIONS          = 6;    // no new entry above this many open positions (<= 0 disables)
 
     static final long    PORTFOLIO_REENTRY_PAUSE_MS      = 0L; //30_000L;      // cooldown after a successful close-all
     static final long    PORTFOLIO_RISK_PAUSE_MS         = 15L * 60_000L; // entry pause after a PORTFOLIO_RISK_LIMIT exit
@@ -158,7 +158,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     // Capital configuration (unchanged except leverage)
     // =========================================================================
-    private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
+    private static final double FIXED_MARGIN = 2000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
     private static final int    LEVERAGE     = 10;        // was 6
     static final double  USDT_INR_RATE       = 102.0;
 
