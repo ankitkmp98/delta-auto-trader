@@ -117,8 +117,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
-    static final boolean PORTFOLIO_BREAKEVEN_ENABLED         = false;
-    static final double  PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT = 5.0; // net profit (% of basis) that activates portfolio protection
+    static final boolean PORTFOLIO_BREAKEVEN_ENABLED         = true;
+    static final double  PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT = 10.0; // net profit (% of basis) that activates portfolio protection
     static final double  PORTFOLIO_BREAKEVEN_LOCK_PERCENT    = 3.0; // protected net profit floor (% of basis) once activated. 0 = true breakeven after costs
 
     static final boolean PORTFOLIO_TRAILING_ENABLED            = false;
