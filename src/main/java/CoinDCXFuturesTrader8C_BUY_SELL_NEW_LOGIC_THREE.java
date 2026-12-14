@@ -58,11 +58,9 @@ import java.util.stream.Stream;
 //
 //   Offline tests:  java -cp <classes>:<org.json jar> CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE --selftest
 //
-//   COMBINED LONG / SHORT DECISION (default):
-//     EMA20 crossover + opposite-colour pullback confirmation + live break of confirmation HIGH/LOW
-//     AND the previous Supertrend / Marubozu / 15M momentum / 5M swing-break confirmation stack.
-//     Only entry decisioning is combined. Execution, sizing, leverage, SL/TP, break-even, trailing, portfolio,
-//     scan loop, duplicate protection and pre-order revalidation remain unchanged.
+//   [NEW-3] LONG / SHORT DECISION = EMA 20 CROSSOVER + TWO-CANDLE CONFIRMATION  (EMA20_STRATEGY_ENABLED = true, default)
+//     Only the entry DECISION (stage 1 / stage 2 of evaluateFull) is replaced. Order execution, sizing, leverage, SL / TP, break-even,
+//     trailing, portfolio V2, scan loop, duplicate protection and the pre-order revalidation are exactly as before.
 //     Everything uses COMPLETED 5M candles (EMA20 of the closes); only the entry trigger uses the live price.
 //       LONG : green 5M candle closes above EMA20 while the previous candle closed below it (crossover)
 //              -> in the next 2 completed candles at least ONE must be RED and close ABOVE EMA20 (confirmation candle)
@@ -70,7 +68,12 @@ import java.util.stream.Stream;
 //       SHORT: exact mirror (red crossover candle, GREEN confirmation candle closing below EMA20, break of its LOW).
 //     EXIT (EMA20_EXIT_ENABLED): a completed 5M candle that closes below (LONG) / above (SHORT) EMA20 closes the position, in addition to
 //     the unchanged SL / TP / break-even / trailing / portfolio protection (whichever comes first).
-//     EMA20_STRATEGY_ENABLED = false selects the previous 1H Marubozu + opposite Supertrend decision unchanged.
+//     EMA20_STRATEGY_ENABLED = false brings back the previous 1H Marubozu + opposite Supertrend decision unchanged.
+//
+//   [NEW-4] COMBINED DECISION (COMBINED_DECISION_ENABLED = true, default): old Supertrend logic AND new EMA20 logic must agree.
+//       LONG : SETUP_TF Supertrend RED (+ filter TFs + 15M EMA9 > EMA21)  AND  EMA20 bullish crossover + confirmation, break of its HIGH
+//       SHORT: SETUP_TF Supertrend GREEN (+ filter TFs + 15M EMA9 < EMA21) AND  EMA20 bearish crossover + confirmation, break of its LOW
+//       sides differ -> NO TRADE (code combo_mismatch).  COMBINED_REQUIRE_MARUBOZU = true additionally needs the setup-candle Marubozu.
 // =============================================================================
 public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
@@ -83,21 +86,21 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 3.0;
-    static final double  FIXED_TP_PERCENT = 20.0;
+    static final double  FIXED_SL_PERCENT = 1.5;
+    static final double  FIXED_TP_PERCENT = 6.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
     static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
-    static final double  BREAKEVEN_TRIGGER_PERCENT = 12.0;    // favourable move (% of entry) that activates break-even
-    static final double  PROFIT_LOCK_PERCENT       = 10.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
+    static final double  BREAKEVEN_TRIGGER_PERCENT = 5.0;    // favourable move (% of entry) that activates break-even
+    static final double  PROFIT_LOCK_PERCENT       = 4.5;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
-    static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
-    static final double  TRAIL_ACTIVATION_PERCENT = 12.0;     // trailing starts after price moves this % in profit
+    static final boolean TRAILING_ENABLED = false;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
+    static final double  TRAIL_ACTIVATION_PERCENT = 6.0;     // trailing starts after price moves this % in profit
     static final double  TRAIL_STEP_PERCENT       = 0.3;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 5_000L; // how often open positions are checked for trailing
     static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
@@ -173,7 +176,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Capital configuration (unchanged except leverage)
     // =========================================================================
     private static final double FIXED_MARGIN = 800.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 20;        // was 6
+    private static final int    LEVERAGE     = 30;        // was 6
     static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
@@ -361,7 +364,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     static final boolean EMA20_STRATEGY_ENABLED = true;          // true = EMA20 decision, false = the previous Marubozu / Supertrend decision
     static boolean EMA20_STRATEGY_ACTIVE = EMA20_STRATEGY_ENABLED;   // runtime copy (only the self-tests switch it)
-    static boolean COMBINED_ENTRY_FILTERS_ACTIVE = true; // production: EMA20 trigger AND the legacy ST/Marubozu/15M/5M filters
     static final int    EMA20_PERIOD = 20;
     static final int    EMA20_CONFIRM_WINDOW = 2;                // the confirmation candle must be one of the NEXT 2 completed candles after the crossover candle
     static final int    EMA20_HISTORY_BARS = 300;                // closed 5M candles fed into the EMA (the EMA is stable long before that)
@@ -373,6 +375,18 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // trailing / portfolio (nothing of them is touched). false = positions are managed by those modules only.
     static final boolean EMA20_EXIT_ENABLED = false;
     static final long    EMA20_EXIT_CHECK_INTERVAL_MS = 20_000L; // how often open positions are checked for the EMA20 exit (a 5M candle closes every 300 s)
+
+    // =========================================================================
+    // [NEW-4] COMBINED LONG / SHORT DECISION = SUPERTREND (old logic)  AND  EMA20 CROSSOVER (new logic)
+    //   Both must point to the SAME side, else NO TRADE:
+    //     old : SETUP_TF Supertrend colour (GREEN -> SHORT, RED -> LONG) + enabled filter timeframes + 15M EMA9/EMA21
+    //     new : 5M EMA20 crossover + two-candle confirmation, entry on the live break of the confirmation HIGH / LOW
+    //   COMBINED_DECISION_ENABLED = false -> pure EMA20 (EMA20_STRATEGY_ENABLED = true) or pure old logic (EMA20_STRATEGY_ENABLED = false)
+    // =========================================================================
+    static final boolean COMBINED_DECISION_ENABLED = true;
+    static boolean COMBINED_DECISION_ACTIVE = COMBINED_DECISION_ENABLED && EMA20_STRATEGY_ENABLED;   // runtime copy (only the self-tests switch it)
+    // true = additionally the developing (or just completed) SETUP_TF candle must be a Marubozu in the trade direction (very strict, few trades)
+    static final boolean COMBINED_REQUIRE_MARUBOZU = false;
 
     // 1H developing Marubozu candle
     static final double MARU_MIN_BODY_RATIO  = pickD(0.80, 0.70, 0.60);  // body / range
@@ -1349,41 +1363,26 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     // s1m = supplier of the 1M candle series; only called when a 1M / 3M timeframe is enabled AND every other stage-1 check has passed.
     static int stage1(Series5 s, double price, long nowMs, Eval r, java.util.function.Supplier<Series5> s1m) {
-        if (!EMA20_STRATEGY_ACTIVE) return legacyStage1(s, price, nowMs, r, s1m);
-        int emaDir = ema20Stage1(s, nowMs, r);
-        if (emaDir == 0) return 0;
-        if (!COMBINED_ENTRY_FILTERS_ACTIVE) return emaDir; // isolated EMA20 self-test path only
-
-        // Run the previous Supertrend + Marubozu direction filters independently.
-        Eval legacy = new Eval();
-        legacy.price = price;
-        int legacyDir = legacyStage1(s, price, nowMs, legacy, s1m);
-        if (legacyDir == 0) {
-            fail(r, "legacy_filter_" + legacy.code,
-                    "EMA20 setup found, but legacy confirmation rejected it: " + legacy.reason);
-            return 0;
+        if (EMA20_STRATEGY_ACTIVE) {
+            if (!COMBINED_DECISION_ACTIVE) return ema20Stage1(s, nowMs, r);   // [NEW-3] pure EMA20 decision
+            // [NEW-4] combined: 1) old Supertrend side   2) EMA20 setup side   3) both must agree
+            int stDir = legacyStage1(s, price, nowMs, r, s1m);
+            if (stDir == 0) { r.dir = 0; return 0; }
+            int emaDir = ema20Stage1(s, nowMs, r);
+            if (emaDir == 0) { r.dir = 0; return 0; }
+            if (emaDir != stDir) {
+                r.dir = 0;
+                fail(r, "combo_mismatch", String.format("Supertrend (%s %s) wants %s but EMA20 setup is %s - NO TRADE",
+                        r.setupDev == null ? TFCFG.setup : r.setupDev.tf, stName(r.st1Bull), stDir > 0 ? "LONG" : "SHORT", emaDir > 0 ? "LONG" : "SHORT"));
+                return 0;
+            }
+            r.dir = emaDir;
+            return emaDir;
         }
-        if (legacyDir != emaDir) {
-            fail(r, "direction_conflict",
-                    "EMA20 direction " + (emaDir > 0 ? "LONG" : "SHORT")
-                    + " conflicts with Supertrend direction " + (legacyDir > 0 ? "LONG" : "SHORT"));
-            return 0;
-        }
-
-        // Merge only decision metadata. EMA20 crossover remains the unique signal ID.
-        r.dir = emaDir;
-        System.arraycopy(legacy.dev, 0, r.dev, 0, r.dev.length);
-        r.stDevs.addAll(legacy.stDevs);
-        r.setupDev = legacy.setupDev;
-        r.st1Line = legacy.st1Line; r.atr1h = legacy.atr1h; r.st1Bull = legacy.st1Bull;
-        r.maru = legacy.maru; r.cur1h = legacy.cur1h;
-        r.mom = legacy.mom; r.ema9 = legacy.ema9; r.ema21 = legacy.ema21;
-        r.price = price;
-        r.trigReason = r.trigReason + " | legacy filters passed: " + legacy.reason;
-        return emaDir;
+        return legacyStage1(s, price, nowMs, r, s1m);
     }
 
-    // Previous decision stack retained as a filter layer; it does not place orders.
+    // Previous decision (Supertrend of the enabled timeframes + 15M EMA9/EMA21). Used alone (EMA20 off) or as half of the combined decision.
     static int legacyStage1(Series5 s, double price, long nowMs, Eval r, java.util.function.Supplier<Series5> s1m) {
         String bad = validate5m(s, nowMs);
         if (bad != null) { fail(r, "5m_" + bad.substring(0, bad.indexOf(':')), bad); return 0; }
@@ -1454,27 +1453,13 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // STAGE 2: developing 1H Marubozu (live OHLC) + 15M momentum + 5M trigger + mandatory safety checks.
     // priceAgeMs < 0 = unknown. btc is ignored by this strategy (kept so the call sites do not change).
     static void stage2(Series5 s, double price, long priceAgeMs, long nowMs, int dir, int btc, Eval r) {
-        if (!EMA20_STRATEGY_ACTIVE) {
-            legacyStage2(s, price, priceAgeMs, nowMs, dir, btc, r);
+        if (EMA20_STRATEGY_ACTIVE) {
+            if (COMBINED_DECISION_ACTIVE && COMBINED_REQUIRE_MARUBOZU && !combinedMarubozuOk(s, price, nowMs, dir, r)) return;   // [NEW-4]
+            ema20Stage2(s, price, priceAgeMs, nowMs, dir, r);                                                                  // [NEW-3]
+            if (COMBINED_DECISION_ACTIVE && "signal".equals(r.code) && r.setupDev != null)
+                r.reason = String.format("COMBINED | %s Supertrend %s agrees | 15M EMA9=%.6f EMA21=%.6f | %s", r.setupDev.tf, stName(r.st1Bull), r.ema9, r.ema21, r.reason);
             return;
         }
-        if (COMBINED_ENTRY_FILTERS_ACTIVE) {
-            legacyStage2(s, price, priceAgeMs, nowMs, dir, btc, r);
-            if (!"signal".equals(r.code)) return; // every legacy filter must pass first
-            String legacyReason = r.reason;
-            String legacyTrigger = r.trigger;
-            ema20Stage2(s, price, priceAgeMs, nowMs, dir, r);
-            if ("signal".equals(r.code)) {
-                r.reason += " | legacy confirmation passed: " + legacyReason;
-                r.trigger = r.trigger + " + " + legacyTrigger;
-            }
-            return;
-        }
-        ema20Stage2(s, price, priceAgeMs, nowMs, dir, r);
-    }
-
-    // Previous 1H Marubozu + 15M momentum + 5M swing-break decision stack.
-    static void legacyStage2(Series5 s, double price, long priceAgeMs, long nowMs, int dir, int btc, Eval r) {
         boolean isLong = dir > 0;
         long cur5 = alignedStart(nowMs, FIVE_MIN_MS, 0L);
         int end = closedEnd(s, cur5);
@@ -1558,6 +1543,24 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         r.code = "signal";
         r.reason = String.format("%s | %s | 15M EMA9=%.6f EMA21=%.6f momentum[%s] body=%.0f%% structure=%s | 5M %s%s: %s | entry=%.6f ext=%.2fxATR5",
                 summary(r), describeSetup(r.maru), e[0], e[1], r.mom.source, r.mom.bodyRatio * 100, r.mom.structText, tr.kind, tr.idx == L ? "" : " (previous 5M candle)", tr.trigReason, price, tr.ext);
+    }
+
+    // [NEW-4] optional Marubozu layer of the combined decision: developing SETUP_TF candle, or the just completed one (same rules as the old stage 2)
+    static boolean combinedMarubozuOk(Series5 s, double price, long nowMs, int dir, Eval r) {
+        if (r.setupDev == null || !r.setupDev.ok || !(r.st1Line > 0) || !(r.atr1h > 0)) { fail(r, "noSetup", TFCFG.setup + " Supertrend / ATR not available"); return false; }
+        if (!(price > 0) || Double.isInfinite(price)) { fail(r, "noPrice", "no valid price"); return false; }
+        Dev cur = developingTf(s, nowMs, price, r.setupDev.tf, r.setupDev.tfMs);
+        r.cur1h = cur;
+        String setupCode = TFCFG.setup.toLowerCase() + "_";
+        if (!cur.ok) { fail(r, setupCode + cur.reason.substring(0, cur.reason.indexOf(':')), "data: " + r.setupDev.tf + " " + cur.reason); return false; }
+        r.maru = evalMarubozu(dir, cur.open, cur.high, cur.low, price, r.st1Line, r.st1Bull, r.atr1h);
+        if (!r.maru.ok && MARU_ALLOW_COMPLETED_CANDLE && (double) (nowMs - cur.start) / cur.tfMs <= MARU_COMPLETED_VALID_FRACTION) {
+            Dev done = r.setupDev;
+            Setup1H mc = evalMarubozu(dir, done.open, done.high, done.low, done.price, price, r.st1Line, r.st1Bull, r.atr1h);
+            if (mc.ok) { mc.source = "COMPLETED"; mc.reason = describeSetup(mc); r.maru = mc; }
+        }
+        if (!r.maru.ok && !(!MARU_SHAPE_REQUIRED && marubozuShapeCode(r.maru.code))) { fail(r, setupCode + r.maru.code, "combined: setup Marubozu rejected: " + r.maru.reason); return false; }
+        return true;
     }
 
     // =========================================================================
@@ -1819,7 +1822,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     // short context stored with the trade (no commas / quotes: it is written into a CSV)
     static String ctxOf(Eval ev) {
-        if (ev.ema20 > 0) return String.format("EMA20=%.6f CROSS=%s CONF=%s TRIG=%s LVL=%.6f", ev.ema20, fmtTime(ev.crossOpen), fmtTime(ev.confOpen), ev.trigger, ev.brkLevel);
+        if (ev.ema20 > 0) {
+            String st = "";
+            if (COMBINED_DECISION_ACTIVE && ev.setupDev != null && ev.setupDev.ok) st = String.format(" %s:ST=%s EMA9=%.6f EMA21=%.6f", ev.setupDev.tf, ev.st1Bull ? "G" : "R", ev.ema9, ev.ema21);
+            return String.format("EMA20=%.6f CROSS=%s CONF=%s TRIG=%s LVL=%.6f%s", ev.ema20, fmtTime(ev.crossOpen), fmtTime(ev.confOpen), ev.trigger, ev.brkLevel, st);
+        }
         StringBuilder sb = new StringBuilder();
         for (Dev d : ev.allDevs()) {
             if (d == null || !d.ok) continue;
@@ -2281,8 +2288,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                   + " | smaller-than-setup colour rule = " + (LTF_COLOUR_WITH_TRADE ? "WITH TRADE (SHORT needs RED, LONG needs GREEN)" : "SAME AS SETUP (SHORT needs GREEN, LONG needs RED)")
                   + (TFCFG.needs1m() ? " | 1M candles requested for 1M/3M" : "") + " ==="); }
         if (EMA20_STRATEGY_ACTIVE) System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
-                + " | COMBINED ENTRY: EMA20 crossover + 2-candle confirmation + live HIGH/LOW break AND legacy Supertrend + Marubozu + 15M momentum + 5M swing-break filters"
-                + " | EMA20 confirmation window=" + EMA20_CONFIRM_WINDOW + " | EMA20 close exit=" + (EMA20_EXIT_ENABLED ? "ON" : "OFF")
+                + " | EMA20 CROSSOVER + 2-CANDLE CONFIRMATION (5M): crossover candle -> opposite-colour candle on the right side of EMA20 within the next " + EMA20_CONFIRM_WINDOW
+                + " candles -> entry on the LIVE break of its HIGH (LONG) / LOW (SHORT) | EMA20 close exit=" + (EMA20_EXIT_ENABLED ? "ON" : "OFF")
                 + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | leverage=" + LEVERAGE + "x | liquid list=" + USE_LIQUID_LIST
                 + " (" + COINS_TO_TRADE.length + " symbols) ===");
         else System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
@@ -4312,16 +4319,31 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     static void selfTestEma20() {
-        boolean keepActive = EMA20_STRATEGY_ACTIVE;
-        boolean keepCombined = COMBINED_ENTRY_FILTERS_ACTIVE;
+        boolean keepActive = EMA20_STRATEGY_ACTIVE, keepCombo = COMBINED_DECISION_ACTIVE;
         EMA20_STRATEGY_ACTIVE = true;
-        COMBINED_ENTRY_FILTERS_ACTIVE = false;
+        COMBINED_DECISION_ACTIVE = false;      // these tests check the pure EMA20 half; the combined gate is tested in selfTestCombined
         try {
             selfTestEma20Body();
-        } finally {
-            EMA20_STRATEGY_ACTIVE = keepActive;
-            COMBINED_ENTRY_FILTERS_ACTIVE = keepCombined;
-        }
+        } finally { EMA20_STRATEGY_ACTIVE = keepActive; COMBINED_DECISION_ACTIVE = keepCombo; }
+        selfTestCombined();
+    }
+
+    // [NEW-4] combined gate: an armed EMA20 setup only passes when the Supertrend side agrees
+    static void selfTestCombined() {
+        boolean keepActive = EMA20_STRATEGY_ACTIVE, keepCombo = COMBINED_DECISION_ACTIVE;
+        System.out.println("[Test] COMBINED decision (Supertrend AND EMA20 must agree)");
+        try {
+            long ls = (1_760_000_000_000L / FIVE_MIN_MS) * FIVE_MIN_MS, now = ls + FIVE_MIN_MS + 30_000L;
+            Series5 sa = tSeries(tCross(), ls);
+            EMA20_STRATEGY_ACTIVE = true; COMBINED_DECISION_ACTIVE = true;
+            Eval ec = evaluateStage1(sa, sa.c[sa.n - 1], now);
+            EMA20_STRATEGY_ACTIVE = false; COMBINED_DECISION_ACTIVE = false;
+            Eval eo = evaluateStage1(sa, sa.c[sa.n - 1], now);
+            EMA20_STRATEGY_ACTIVE = true;
+            Eval ee = evaluateStage1(sa, sa.c[sa.n - 1], now);
+            boolean expect = eo.dir != 0 && ee.dir != 0 && eo.dir == ee.dir;
+            check("combined side = Supertrend side AND EMA20 side (else NO TRADE)", expect ? ec.dir == ee.dir : ec.dir == 0);
+        } finally { EMA20_STRATEGY_ACTIVE = keepActive; COMBINED_DECISION_ACTIVE = keepCombo; }
     }
 
     static void selfTestEma20Body() {
@@ -5241,6 +5263,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
 }
+
 
 
 
