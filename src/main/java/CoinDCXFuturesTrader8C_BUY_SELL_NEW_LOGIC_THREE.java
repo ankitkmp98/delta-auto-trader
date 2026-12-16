@@ -61,19 +61,14 @@ import java.util.stream.Stream;
 //   [NEW-3] LONG / SHORT DECISION = EMA 20 CROSSOVER + TWO-CANDLE CONFIRMATION  (EMA20_STRATEGY_ENABLED = true, default)
 //     Only the entry DECISION (stage 1 / stage 2 of evaluateFull) is replaced. Order execution, sizing, leverage, SL / TP, break-even,
 //     trailing, portfolio V2, scan loop, duplicate protection and the pre-order revalidation are exactly as before.
-//     Everything uses COMPLETED 15M candles (EMA20_TF_MS, built from 5M history; EMA20 of the closes); only the entry trigger uses the live price.
-//       LONG : green 15M candle closes above EMA20 while the previous candle closed below it (crossover)
+//     Everything uses COMPLETED 5M candles (EMA20 of the closes); only the entry trigger uses the live price.
+//       LONG : green 5M candle closes above EMA20 while the previous candle closed below it (crossover)
 //              -> in the next 2 completed candles at least ONE must be RED and close ABOVE EMA20 (confirmation candle)
 //              -> entry the moment the live price breaks ABOVE that candle's HIGH.   Any close below EMA20 before the entry kills the setup.
 //       SHORT: exact mirror (red crossover candle, GREEN confirmation candle closing below EMA20, break of its LOW).
-//     EXIT (EMA20_EXIT_ENABLED): a completed 15M candle that closes below (LONG) / above (SHORT) EMA20 closes the position, in addition to
+//     EXIT (EMA20_EXIT_ENABLED): a completed 5M candle that closes below (LONG) / above (SHORT) EMA20 closes the position, in addition to
 //     the unchanged SL / TP / break-even / trailing / portfolio protection (whichever comes first).
 //     EMA20_STRATEGY_ENABLED = false brings back the previous 1H Marubozu + opposite Supertrend decision unchanged.
-//
-//   [NEW-4] COMBINED DECISION (COMBINED_DECISION_ENABLED = true, default): old Supertrend logic AND new EMA20 logic must agree.
-//       LONG : SETUP_TF Supertrend RED (+ filter TFs + 15M EMA9 > EMA21)  AND  EMA20 bullish crossover + confirmation, break of its HIGH
-//       SHORT: SETUP_TF Supertrend GREEN (+ filter TFs + 15M EMA9 < EMA21) AND  EMA20 bearish crossover + confirmation, break of its LOW
-//       sides differ -> NO TRADE (code combo_mismatch).  COMBINED_REQUIRE_MARUBOZU = true additionally needs the setup-candle Marubozu.
 // =============================================================================
 public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
@@ -93,15 +88,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
     static final boolean BREAKEVEN_ENABLED = false;           // MASTER SWITCH: false = break-even / profit-lock OFF
-    static final double  BREAKEVEN_TRIGGER_PERCENT = 3.0;    // favourable move (% of entry) that activates break-even
-    static final double  PROFIT_LOCK_PERCENT       = 2.5;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
+    static final double  BREAKEVEN_TRIGGER_PERCENT = 4.0;    // favourable move (% of entry) that activates break-even
+    static final double  PROFIT_LOCK_PERCENT       = 3.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
     static final boolean TRAILING_ENABLED = false;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
-    static final double  TRAIL_ACTIVATION_PERCENT = 3.5;     // trailing starts after price moves this % in profit
-    static final double  TRAIL_STEP_PERCENT       = 0.01;     // SL/TP are moved only when price advanced this % beyond the last trail point
+    static final double  TRAIL_ACTIVATION_PERCENT = 4.5;     // trailing starts after price moves this % in profit
+    static final double  TRAIL_STEP_PERCENT       = 0.3;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 5_000L; // how often open positions are checked for trailing
     static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
     static final long    TRAIL_VERIFY_DELAY_MS    = 800;  // wait before reading the position back after an update
@@ -118,7 +113,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
     static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = false;    // hard target: close ALL when NET portfolio profit >= target
-    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 5.0;     // 3.0 / 4.0 / 5.0 ...
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 3.0;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
@@ -360,39 +355,21 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static String L(String msg) { return TFCFG.setup.equals("1H") ? msg : msg.replace("1H", TFCFG.setup); }
     // =========================================================================
     // EMA 20 CROSSOVER + TWO-CANDLE CONFIRMATION STRATEGY                                    [NEW-3]
-    // Replaces ONLY the LONG / SHORT decision. 15M timeframe (EMA20_TF_MS), EMA20 of the closes of COMPLETED candles, no repainting.
+    // Replaces ONLY the LONG / SHORT decision. 5M timeframe, EMA20 of the closes of COMPLETED candles, no repainting.
     // =========================================================================
     static final boolean EMA20_STRATEGY_ENABLED = true;          // true = EMA20 decision, false = the previous Marubozu / Supertrend decision
     static boolean EMA20_STRATEGY_ACTIVE = EMA20_STRATEGY_ENABLED;   // runtime copy (only the self-tests switch it)
     static final int    EMA20_PERIOD = 20;
-    // [NEW-5] TIMEFRAME of the whole EMA20 strategy (EMA20, crossover, two-candle confirmation, exit). Built from the 5M history:
-    //   completed 15M candle = exactly three 5M candles of one 15M bucket (open of the 1st, max high, min low, close of the 3rd, summed volume).
-    //   Change both lines together to go back to 5M (FIVE_MIN_MS / "5M") or to 30M (30 * MIN_MS / "30M").
-    static final long   EMA20_TF_MS   = FIFTEEN_MIN_MS;
-    static final String EMA20_TF_NAME = "15M";
-    static final int    EMA20_TF_PER_5M = (int) (EMA20_TF_MS / FIVE_MIN_MS);   // 5M candles per EMA20 candle (liquidity check is kept per 5M)
     static final int    EMA20_CONFIRM_WINDOW = 2;                // the confirmation candle must be one of the NEXT 2 completed candles after the crossover candle
-    static final int    EMA20_HISTORY_BARS = 300;                // closed EMA20_TF candles fed into the EMA (300 x 15M = 900 5M candles, HIST_5M = 1800)
-    static final int    EMA20_MIN_BARS = 60;                     // closed EMA20_TF candles needed before a symbol is evaluated
-    static final int    EMA20_GAP_CHECK_BARS = 100;              // the last this-many closed EMA20_TF candles must have no gap (else NO TRADE)
+    static final int    EMA20_HISTORY_BARS = 300;                // closed 5M candles fed into the EMA (the EMA is stable long before that)
+    static final int    EMA20_MIN_BARS = 60;                     // closed 5M candles needed before a symbol is evaluated
+    static final int    EMA20_GAP_CHECK_BARS = 100;              // the last this-many closed 5M candles must have no gap (else NO TRADE)
     // anti-chase: the live price may be at most this x ATR5 beyond the broken HIGH / LOW (0 = off). The entry is meant to fire "as soon as" the level breaks.
     static final double EMA20_MAX_BREAK_EXT_ATR5 = pickD(1.0, 1.5, 2.0);
     // EXIT: a COMPLETED 5M candle that closes below EMA20 (LONG) / above EMA20 (SHORT) closes the position. Works next to SL / TP / break-even /
     // trailing / portfolio (nothing of them is touched). false = positions are managed by those modules only.
     static final boolean EMA20_EXIT_ENABLED = false;
     static final long    EMA20_EXIT_CHECK_INTERVAL_MS = 20_000L; // how often open positions are checked for the EMA20 exit (a 5M candle closes every 300 s)
-
-    // =========================================================================
-    // [NEW-4] COMBINED LONG / SHORT DECISION = SUPERTREND (old logic)  AND  EMA20 CROSSOVER (new logic)
-    //   Both must point to the SAME side, else NO TRADE:
-    //     old : SETUP_TF Supertrend colour (GREEN -> SHORT, RED -> LONG) + enabled filter timeframes + 15M EMA9/EMA21
-    //     new : 5M EMA20 crossover + two-candle confirmation, entry on the live break of the confirmation HIGH / LOW
-    //   COMBINED_DECISION_ENABLED = false -> pure EMA20 (EMA20_STRATEGY_ENABLED = true) or pure old logic (EMA20_STRATEGY_ENABLED = false)
-    // =========================================================================
-    static final boolean COMBINED_DECISION_ENABLED = true;
-    static boolean COMBINED_DECISION_ACTIVE = COMBINED_DECISION_ENABLED && EMA20_STRATEGY_ENABLED;   // runtime copy (only the self-tests switch it)
-    // true = additionally the developing (or just completed) SETUP_TF candle must be a Marubozu in the trade direction (very strict, few trades)
-    static final boolean COMBINED_REQUIRE_MARUBOZU = false;
 
     // 1H developing Marubozu candle
     static final double MARU_MIN_BODY_RATIO  = pickD(0.80, 0.70, 0.60);  // body / range
@@ -1369,27 +1346,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     // s1m = supplier of the 1M candle series; only called when a 1M / 3M timeframe is enabled AND every other stage-1 check has passed.
     static int stage1(Series5 s, double price, long nowMs, Eval r, java.util.function.Supplier<Series5> s1m) {
-        if (EMA20_STRATEGY_ACTIVE) {
-            if (!COMBINED_DECISION_ACTIVE) return ema20Stage1(s, nowMs, r);   // [NEW-3] pure EMA20 decision
-            // [NEW-4] combined: 1) old Supertrend side   2) EMA20 setup side   3) both must agree
-            int stDir = legacyStage1(s, price, nowMs, r, s1m);
-            if (stDir == 0) { r.dir = 0; return 0; }
-            int emaDir = ema20Stage1(s, nowMs, r);
-            if (emaDir == 0) { r.dir = 0; return 0; }
-            if (emaDir != stDir) {
-                r.dir = 0;
-                fail(r, "combo_mismatch", String.format("Supertrend (%s %s) wants %s but EMA20 setup is %s - NO TRADE",
-                        r.setupDev == null ? TFCFG.setup : r.setupDev.tf, stName(r.st1Bull), stDir > 0 ? "LONG" : "SHORT", emaDir > 0 ? "LONG" : "SHORT"));
-                return 0;
-            }
-            r.dir = emaDir;
-            return emaDir;
-        }
-        return legacyStage1(s, price, nowMs, r, s1m);
-    }
-
-    // Previous decision (Supertrend of the enabled timeframes + 15M EMA9/EMA21). Used alone (EMA20 off) or as half of the combined decision.
-    static int legacyStage1(Series5 s, double price, long nowMs, Eval r, java.util.function.Supplier<Series5> s1m) {
+        if (EMA20_STRATEGY_ACTIVE) return ema20Stage1(s, nowMs, r);      // [NEW-3] EMA20 crossover + two-candle confirmation decides LONG / SHORT
         String bad = validate5m(s, nowMs);
         if (bad != null) { fail(r, "5m_" + bad.substring(0, bad.indexOf(':')), bad); return 0; }
         long cur5 = alignedStart(nowMs, FIVE_MIN_MS, 0L);
@@ -1459,13 +1416,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // STAGE 2: developing 1H Marubozu (live OHLC) + 15M momentum + 5M trigger + mandatory safety checks.
     // priceAgeMs < 0 = unknown. btc is ignored by this strategy (kept so the call sites do not change).
     static void stage2(Series5 s, double price, long priceAgeMs, long nowMs, int dir, int btc, Eval r) {
-        if (EMA20_STRATEGY_ACTIVE) {
-            if (COMBINED_DECISION_ACTIVE && COMBINED_REQUIRE_MARUBOZU && !combinedMarubozuOk(s, price, nowMs, dir, r)) return;   // [NEW-4]
-            ema20Stage2(s, price, priceAgeMs, nowMs, dir, r);                                                                  // [NEW-3]
-            if (COMBINED_DECISION_ACTIVE && "signal".equals(r.code) && r.setupDev != null)
-                r.reason = String.format("COMBINED | %s Supertrend %s agrees | 15M EMA9=%.6f EMA21=%.6f | %s", r.setupDev.tf, stName(r.st1Bull), r.ema9, r.ema21, r.reason);
-            return;
-        }
+        if (EMA20_STRATEGY_ACTIVE) { ema20Stage2(s, price, priceAgeMs, nowMs, dir, r); return; }   // [NEW-3]
         boolean isLong = dir > 0;
         long cur5 = alignedStart(nowMs, FIVE_MIN_MS, 0L);
         int end = closedEnd(s, cur5);
@@ -1551,28 +1502,10 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 summary(r), describeSetup(r.maru), e[0], e[1], r.mom.source, r.mom.bodyRatio * 100, r.mom.structText, tr.kind, tr.idx == L ? "" : " (previous 5M candle)", tr.trigReason, price, tr.ext);
     }
 
-    // [NEW-4] optional Marubozu layer of the combined decision: developing SETUP_TF candle, or the just completed one (same rules as the old stage 2)
-    static boolean combinedMarubozuOk(Series5 s, double price, long nowMs, int dir, Eval r) {
-        if (r.setupDev == null || !r.setupDev.ok || !(r.st1Line > 0) || !(r.atr1h > 0)) { fail(r, "noSetup", TFCFG.setup + " Supertrend / ATR not available"); return false; }
-        if (!(price > 0) || Double.isInfinite(price)) { fail(r, "noPrice", "no valid price"); return false; }
-        Dev cur = developingTf(s, nowMs, price, r.setupDev.tf, r.setupDev.tfMs);
-        r.cur1h = cur;
-        String setupCode = TFCFG.setup.toLowerCase() + "_";
-        if (!cur.ok) { fail(r, setupCode + cur.reason.substring(0, cur.reason.indexOf(':')), "data: " + r.setupDev.tf + " " + cur.reason); return false; }
-        r.maru = evalMarubozu(dir, cur.open, cur.high, cur.low, price, r.st1Line, r.st1Bull, r.atr1h);
-        if (!r.maru.ok && MARU_ALLOW_COMPLETED_CANDLE && (double) (nowMs - cur.start) / cur.tfMs <= MARU_COMPLETED_VALID_FRACTION) {
-            Dev done = r.setupDev;
-            Setup1H mc = evalMarubozu(dir, done.open, done.high, done.low, done.price, price, r.st1Line, r.st1Bull, r.atr1h);
-            if (mc.ok) { mc.source = "COMPLETED"; mc.reason = describeSetup(mc); r.maru = mc; }
-        }
-        if (!r.maru.ok && !(!MARU_SHAPE_REQUIRED && marubozuShapeCode(r.maru.code))) { fail(r, setupCode + r.maru.code, "combined: setup Marubozu rejected: " + r.maru.reason); return false; }
-        return true;
-    }
-
     // =========================================================================
     // EMA 20 CROSSOVER + TWO-CANDLE CONFIRMATION  -  LONG / SHORT DECISION                  [NEW-3]
     //
-    //   The whole setup is re-derived on every scan from the COMPLETED 15M (EMA20_TF) candles (stateless -> survives restarts, nothing to persist):
+    //   The whole setup is re-derived on every scan from the COMPLETED 5M candles (stateless -> survives restarts, nothing to persist):
     //     LONG   crossover candle X  = the first candle after the latest close below EMA20 (i = X-1), it is GREEN and closes ABOVE EMA20
     //            confirmation candle = the first of X+1 / X+2 that is RED and closes ABOVE EMA20   (neither -> setup rejected)
     //            trigger             = HIGH of the confirmation candle; LONG as soon as the LIVE price is above it
@@ -1582,7 +1515,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   and the signal id (Eval.candleOpen) = start of the crossover candle -> ONE entry per crossover setup.
     // =========================================================================
     static class Ema20Ctx {
-        int L;                                   // index of the last COMPLETED EMA20_TF (15M) candle
+        int L;                                   // index of the last COMPLETED 5M candle
         long[] t;
         double[] o, h, l, c, v, ema;
     }
@@ -1591,29 +1524,16 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static Ema20Ctx ema20Context(Series5 s, long nowMs, Eval r) {
         String bad = validate5m(s, nowMs);
         if (bad != null) { fail(r, "5m_" + bad.substring(0, bad.indexOf(':')), bad); return null; }
-        // [NEW-5] completed EMA20_TF (15M) candles from the 5M history; the developing 15M candle is never used
-        long curTf = alignedStart(nowMs, EMA20_TF_MS, HTF_ALIGN_OFFSET_MS);
-        Bars b = aggComplete(s, EMA20_TF_MS, curTf);
-        String tf = EMA20_TF_NAME;
-        if (b.n < EMA20_MIN_BARS || b.t[b.n - 1] != curTf - EMA20_TF_MS) { fail(r, "ema20tf_noClosed", "last CLOSED " + tf + " candle missing / fewer than " + EMA20_MIN_BARS + " closed " + tf + " candles (have " + b.n + ")"); return null; }
-        int W = Math.min(b.n, EMA20_HISTORY_BARS), from = b.n - W;
+        long cur5 = alignedStart(nowMs, FIVE_MIN_MS, 0L);
+        int end = closedEnd(s, cur5);
+        if (end < EMA20_MIN_BARS || s.t[end - 1] != cur5 - FIVE_MIN_MS) { fail(r, "5m_noClosed", "last CLOSED 5M candle missing / fewer than " + EMA20_MIN_BARS + " closed 5M candles"); return null; }
+        int W = Math.min(end, EMA20_HISTORY_BARS), from = end - W;
         for (int i = Math.max(1, W - EMA20_GAP_CHECK_BARS); i < W; i++)
-            if (b.t[from + i] - b.t[from + i - 1] != EMA20_TF_MS) { fail(r, "ema20tf_gap", "gap inside the last " + EMA20_GAP_CHECK_BARS + " closed " + tf + " candles"); return null; }
-        // summed volume per bucket (-1 = volume unknown for that bucket)
-        Map<Long, Double> vol = new HashMap<>();
-        for (int i = 0; i < s.n; i++) {
-            long k = alignedStart(s.t[i], EMA20_TF_MS, HTF_ALIGN_OFFSET_MS);
-            if (k < b.t[from]) continue;
-            Double prev = vol.get(k);
-            vol.put(k, (prev != null && prev < 0) || s.v[i] < 0 ? -1.0 : (prev == null ? 0 : prev) + s.v[i]);
-        }
+            if (s.t[from + i] - s.t[from + i - 1] != FIVE_MIN_MS) { fail(r, "5m_gap", "gap inside the last " + EMA20_GAP_CHECK_BARS + " closed 5M candles"); return null; }
         Ema20Ctx x = new Ema20Ctx();
         x.L = W - 1;
         x.t = new long[W]; x.o = new double[W]; x.h = new double[W]; x.l = new double[W]; x.c = new double[W]; x.v = new double[W];
-        for (int i = 0; i < W; i++) {
-            x.t[i] = b.t[from + i]; x.o[i] = b.o[from + i]; x.h[i] = b.h[from + i]; x.l[i] = b.l[from + i]; x.c[i] = b.c[from + i];
-            x.v[i] = vol.getOrDefault(x.t[i], -1.0);
-        }
+        for (int i = 0; i < W; i++) { x.t[i] = s.t[from + i]; x.o[i] = s.o[from + i]; x.h[i] = s.h[from + i]; x.l[i] = s.l[from + i]; x.c[i] = s.c[from + i]; x.v[i] = s.v[from + i]; }
         x.ema = emaSeries(x.c, EMA20_PERIOD);
         if (!(x.ema[x.L] > 0)) { fail(r, "ema20_noData", "EMA20 not available"); return null; }
         return x;
@@ -1633,7 +1553,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         boolean isLong;
         if (cx.c[L] > cx.ema[L]) isLong = true;
         else if (cx.c[L] < cx.ema[L]) isLong = false;
-        else { r.reason = "last closed " + EMA20_TF_NAME + " candle closed exactly on EMA20 - no side"; return r; }
+        else { r.reason = "last closed 5M candle closed exactly on EMA20 - no side"; return r; }
         r.dir = isLong ? 1 : -1;
         String side = isLong ? "LONG" : "SHORT";
         // latest candle that closed on the OTHER side of EMA20 = the "previous candle" of the crossover candle
@@ -1724,7 +1644,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         }
         double[] atrS = calcATRSeries(cx.h, cx.l, cx.c, ATR_PERIOD_5M);
         r.atr5 = atrS[L];
-        if (!(r.atr5 > 0)) { fail(r, "atr", EMA20_TF_NAME + " ATR not available"); return; }      // r.atr5 holds the ATR of the EMA20 timeframe
+        if (!(r.atr5 > 0)) { fail(r, "atr", "5M ATR not available"); return; }
         double ext = (isLong ? price - st.level : st.level - price) / r.atr5;
         if (EMA20_MAX_BREAK_EXT_ATR5 > 0 && ext > EMA20_MAX_BREAK_EXT_ATR5) {
             fail(r, "chase", String.format("price already %.2f x ATR5 beyond the broken level (max %.2f) - not chased", ext, EMA20_MAX_BREAK_EXT_ATR5));
@@ -1734,20 +1654,20 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         // ---- mandatory safety: fresh data, no spike, liquidity (same checks as before) ----
         if (priceAgeMs >= 0 && priceAgeMs > ENTRY_MAX_PRICE_AGE_MS) { fail(r, "stalePrice", "last trade is " + (priceAgeMs / 1000) + "s old"); return; }
         double prevAtr = L >= 1 ? atrS[L - 1] : r.atr5;
-        if ((cx.h[L] - cx.l[L]) > ENTRY_SPIKE_RANGE_ATR5 * prevAtr) { fail(r, "spike", String.format("last closed " + EMA20_TF_NAME + " range %.6f > %.1f x ATR %.6f", cx.h[L] - cx.l[L], ENTRY_SPIKE_RANGE_ATR5, prevAtr)); return; }
+        if ((cx.h[L] - cx.l[L]) > ENTRY_SPIKE_RANGE_ATR5 * prevAtr) { fail(r, "spike", String.format("last closed 5M range %.6f > %.1f x ATR %.6f", cx.h[L] - cx.l[L], ENTRY_SPIKE_RANGE_ATR5, prevAtr)); return; }
         if (Math.abs(price - cx.c[L]) / cx.c[L] * 100.0 > ENTRY_SPIKE_JUMP_PCT) { fail(r, "spike", String.format("live price %.6f jumped %.2f%% from the last close", price, Math.abs(price - cx.c[L]) / cx.c[L] * 100.0)); return; }
         boolean volAvail = cx.v[L] >= 0;
         for (int i = L - VOLUME_AVG_BARS + 1; i <= L; i++) if (i < 0 || cx.v[i] < 0) { volAvail = false; break; }
         if (ENTRY_LIQUIDITY_CHECK_ENABLED && volAvail) {
             double sum = 0;
             for (int i = L - VOLUME_AVG_BARS + 1; i <= L; i++) sum += cx.v[i];
-            double notional = sum / VOLUME_AVG_BARS * price / EMA20_TF_PER_5M;      // per 5M, same threshold as before
+            double notional = sum / VOLUME_AVG_BARS * price;
             if (notional < ENTRY_MIN_AVG_5M_NOTIONAL_USDT) { fail(r, "illiquid", String.format("avg 5M traded notional %.1f < %.1f", notional, ENTRY_MIN_AVG_5M_NOTIONAL_USDT)); return; }
         }
 
         r.signal = isLong ? "BUY" : "SELL";
         r.code = "signal";
-        r.reason = String.format("EMA20[" + EMA20_TF_NAME + "] %s | crossover %s | confirmation candle %s | live price %.6f broke %s %.6f (ext %.2fxATR5) | EMA20=%.6f",
+        r.reason = String.format("EMA20 %s | crossover %s | confirmation candle %s | live price %.6f broke %s %.6f (ext %.2fxATR5) | EMA20=%.6f",
                 isLong ? "LONG" : "SHORT", fmtTime(cx.t[st.x]), fmtTime(cx.t[st.k]), price, isLong ? "above the HIGH" : "below the LOW", st.level, ext, cx.ema[L]);
     }
 
@@ -1757,11 +1677,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         Ema20Ctx cx = ema20Context(s, nowMs, null);
         if (cx == null || openedMs <= 0) return null;
         for (int i = cx.L; i >= 0; i--) {
-            long closeMs = cx.t[i] + EMA20_TF_MS;
+            long closeMs = cx.t[i] + FIVE_MIN_MS;
             if (closeMs <= openedMs) break;                       // candles that closed before the entry are not part of the position
             if (Double.isNaN(cx.ema[i])) break;
             if (isLong ? cx.c[i] < cx.ema[i] : cx.c[i] > cx.ema[i])
-                return String.format(EMA20_TF_NAME + " candle %s closed %.6f %s EMA20 %.6f", fmtTime(cx.t[i]), cx.c[i], isLong ? "below" : "above", cx.ema[i]);
+                return String.format("5M candle %s closed %.6f %s EMA20 %.6f", fmtTime(cx.t[i]), cx.c[i], isLong ? "below" : "above", cx.ema[i]);
         }
         return null;
     }
@@ -1841,11 +1761,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     // short context stored with the trade (no commas / quotes: it is written into a CSV)
     static String ctxOf(Eval ev) {
-        if (ev.ema20 > 0) {
-            String st = "";
-            if (COMBINED_DECISION_ACTIVE && ev.setupDev != null && ev.setupDev.ok) st = String.format(" %s:ST=%s EMA9=%.6f EMA21=%.6f", ev.setupDev.tf, ev.st1Bull ? "G" : "R", ev.ema9, ev.ema21);
-            return String.format("EMA20=%.6f CROSS=%s CONF=%s TRIG=%s LVL=%.6f%s", ev.ema20, fmtTime(ev.crossOpen), fmtTime(ev.confOpen), ev.trigger, ev.brkLevel, st);
-        }
+        if (ev.ema20 > 0) return String.format("EMA20=%.6f CROSS=%s CONF=%s TRIG=%s LVL=%.6f", ev.ema20, fmtTime(ev.crossOpen), fmtTime(ev.confOpen), ev.trigger, ev.brkLevel);
         StringBuilder sb = new StringBuilder();
         for (Dev d : ev.allDevs()) {
             if (d == null || !d.ok) continue;
@@ -4327,55 +4243,27 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     private static void tRedAbove(List<double[]> cs, double above) { tAdd(cs, tLast(cs), tEma(cs) + above); }     // RED (close < previous close) closing above EMA20
     private static void tGreen(List<double[]> cs, double step) { tAdd(cs, tLast(cs), tLast(cs) + step); }
     private static Series5 tSeries(List<double[]> cs, long lastClosedStart) {
-        // [NEW-5] every test candle is one EMA20_TF (15M) candle, written as EMA20_TF_PER_5M 5M candles with exactly that OHLC:
-        //   first 5M = flat at the open, middle = open -> close, last 5M = close with the full high / low (so s.h / s.l of the last 5M = 15M high / low)
-        int n = cs.size(), m = EMA20_TF_PER_5M;
-        Series5 s = new Series5(n * m);
+        int n = cs.size();
+        Series5 s = new Series5(n);
         for (int i = 0; i < n; i++) {
             double[] k = cs.get(i);
-            long st = lastClosedStart - (long) (n - 1 - i) * EMA20_TF_MS;
-            for (int j = 0; j < m; j++) {
-                int q = i * m + j;
-                s.t[q] = st + j * FIVE_MIN_MS; s.v[q] = 1_000_000;
-                if (j == m - 1)      { s.o[q] = m == 1 ? k[0] : k[3]; s.h[q] = k[1]; s.l[q] = k[2]; s.c[q] = k[3]; }
-                else if (j == 0)     { s.o[q] = k[0]; s.h[q] = k[0]; s.l[q] = k[0]; s.c[q] = m == 2 ? k[3] : k[0]; s.h[q] = Math.max(k[0], s.c[q]); s.l[q] = Math.min(k[0], s.c[q]); }
-                else                 { s.o[q] = k[0]; s.c[q] = k[3]; s.h[q] = Math.max(k[0], k[3]); s.l[q] = Math.min(k[0], k[3]); }
-            }
+            s.t[i] = lastClosedStart - (long) (n - 1 - i) * FIVE_MIN_MS;
+            s.o[i] = k[0]; s.h[i] = k[1]; s.l[i] = k[2]; s.c[i] = k[3]; s.v[i] = 1_000_000;
         }
         return s;
     }
 
     static void selfTestEma20() {
-        boolean keepActive = EMA20_STRATEGY_ACTIVE, keepCombo = COMBINED_DECISION_ACTIVE;
+        boolean keepActive = EMA20_STRATEGY_ACTIVE;
         EMA20_STRATEGY_ACTIVE = true;
-        COMBINED_DECISION_ACTIVE = false;      // these tests check the pure EMA20 half; the combined gate is tested in selfTestCombined
         try {
             selfTestEma20Body();
-        } finally { EMA20_STRATEGY_ACTIVE = keepActive; COMBINED_DECISION_ACTIVE = keepCombo; }
-        selfTestCombined();
-    }
-
-    // [NEW-4] combined gate: an armed EMA20 setup only passes when the Supertrend side agrees
-    static void selfTestCombined() {
-        boolean keepActive = EMA20_STRATEGY_ACTIVE, keepCombo = COMBINED_DECISION_ACTIVE;
-        System.out.println("[Test] COMBINED decision (Supertrend AND EMA20 must agree)");
-        try {
-            long ls = (1_760_000_000_000L / EMA20_TF_MS) * EMA20_TF_MS, now = ls + EMA20_TF_MS + 30_000L;
-            Series5 sa = tSeries(tCross(), ls);
-            EMA20_STRATEGY_ACTIVE = true; COMBINED_DECISION_ACTIVE = true;
-            Eval ec = evaluateStage1(sa, sa.c[sa.n - 1], now);
-            EMA20_STRATEGY_ACTIVE = false; COMBINED_DECISION_ACTIVE = false;
-            Eval eo = evaluateStage1(sa, sa.c[sa.n - 1], now);
-            EMA20_STRATEGY_ACTIVE = true;
-            Eval ee = evaluateStage1(sa, sa.c[sa.n - 1], now);
-            boolean expect = eo.dir != 0 && ee.dir != 0 && eo.dir == ee.dir;
-            check("combined side = Supertrend side AND EMA20 side (else NO TRADE)", expect ? ec.dir == ee.dir : ec.dir == 0);
-        } finally { EMA20_STRATEGY_ACTIVE = keepActive; COMBINED_DECISION_ACTIVE = keepCombo; }
+        } finally { EMA20_STRATEGY_ACTIVE = keepActive; }
     }
 
     static void selfTestEma20Body() {
-        long ls = (1_760_000_000_000L / EMA20_TF_MS) * EMA20_TF_MS;     // start of the last COMPLETED 15M candle
-        long now = ls + EMA20_TF_MS + 30_000L;                           // 30 s into the forming candle
+        long ls = (1_760_000_000_000L / FIVE_MIN_MS) * FIVE_MIN_MS;     // start of the last COMPLETED 5M candle
+        long now = ls + FIVE_MIN_MS + 30_000L;                           // 30 s into the forming candle
         System.out.println("[Test] EMA20 crossover + two-candle confirmation (LONG, then the exact SHORT mirror)");
 
         // --- crossover candle only: the window has not started yet ---
@@ -4392,7 +4280,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         double lvB = b.get(b.size() - 1)[1];
         Eval b1 = evaluateStage1(sb, sb.c[sb.n - 1], now);
         check("RED candle closing above EMA20 right after the crossover -> LONG setup armed", b1.dir == 1 && Math.abs(b1.brkLevel - lvB) < 1e-12);
-        check("signal id = the crossover candle (one entry per crossover setup)", b1.candleOpen == ls - EMA20_TF_MS && b1.crossOpen == b1.candleOpen && b1.confOpen == ls);
+        check("signal id = the crossover candle (one entry per crossover setup)", b1.candleOpen == ls - FIVE_MIN_MS && b1.crossOpen == b1.candleOpen && b1.confOpen == ls);
         Eval b2 = evaluateFull(sb, lvB - 0.05, 5_000, now, 1);
         check("price still below the confirmation HIGH -> NO entry (not on the crossover, not on the close)", b2.signal.equals("NO TRADE") && b2.code.equals("trigger"));
         Eval b3 = evaluateFull(sb, lvB, 5_000, now, 1);
@@ -4412,14 +4300,14 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         Arrays.fill(thin.v, 0.001);
         check("illiquid market -> NO TRADE", evaluateFull(thin, lvB + 0.05, 5_000, now, 1).code.equals("illiquid"));
         Series5 gap = tSeries(b, ls);
-        gap.t[gap.n - 10] -= EMA20_TF_MS;
+        gap.t[gap.n - 10] -= FIVE_MIN_MS;
         check("gap inside the recent closed candles -> NO TRADE, never guessed", evaluateFull(gap, lvB + 0.05, 5_000, now, 1).signal.equals("NO TRADE") && evaluateStage1(gap, gap.c[gap.n - 1], now).dir == 0);
         check("invalid price -> NO TRADE", evaluateFull(sb, Double.NaN, 5_000, now, 1).signal.equals("NO TRADE") && evaluateFull(sb, 0, 5_000, now, 1).signal.equals("NO TRADE"));
 
         // --- a forming (not yet closed) candle never changes the decision (no repainting / no future data) ---
         Series5 withForming = new Series5(sb.n + 1);
         for (int i = 0; i < sb.n; i++) { withForming.t[i] = sb.t[i]; withForming.o[i] = sb.o[i]; withForming.h[i] = sb.h[i]; withForming.l[i] = sb.l[i]; withForming.c[i] = sb.c[i]; withForming.v[i] = sb.v[i]; }
-        int fi = sb.n; withForming.t[fi] = ls + EMA20_TF_MS; withForming.o[fi] = 100; withForming.h[fi] = 300; withForming.l[fi] = 1; withForming.c[fi] = 50; withForming.v[fi] = 1;
+        int fi = sb.n; withForming.t[fi] = ls + FIVE_MIN_MS; withForming.o[fi] = 100; withForming.h[fi] = 300; withForming.l[fi] = 1; withForming.c[fi] = 50; withForming.v[fi] = 1;
         Eval bf = evaluateFull(withForming, lvB + 0.05, 5_000, now, 1);
         check("a forming candle with crazy values is ignored (only completed candles decide)", bf.signal.equals("BUY") && Math.abs(bf.brkLevel - lvB) < 1e-12);
 
@@ -4484,33 +4372,33 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         check("mirror: GREEN candle that closes ABOVE EMA20 invalidates the SHORT setup", evaluateFull(mirrorSeries(se, 100.0), mirrorSeries(se, 100.0).c[se.n - 1] - 5, 5_000, now, 1).signal.equals("NO TRADE"));
         check("mirror: trigger already broken earlier -> not chased", evaluateFull(mirrorSeries(sg, 100.0), mirrorSeries(sg, 100.0).c[sg.n - 1] - 0.05, 5_000, now, 1).code.equals("ema20_broken"));
 
-        // --- exit: only a COMPLETED 15M candle closing through EMA20, only after the entry ---
-        System.out.println("[Test] EMA20 exit (completed 15M close on the wrong side of EMA20)");
+        // --- exit: only a COMPLETED 5M candle closing through EMA20, only after the entry ---
+        System.out.println("[Test] EMA20 exit (completed 5M close on the wrong side of EMA20)");
         List<double[]> x1 = tCross();
         tRedAbove(x1, 0.25);
         tGreen(x1, 0.9);                                    // breakout candle (the entry happens inside it)
-        long dStart = ls - 0 * EMA20_TF_MS;                   // the breakout candle is the last closed candle in this series
+        long dStart = ls - 0 * FIVE_MIN_MS;                   // the breakout candle is the last closed candle in this series
         long entryMs = dStart + 60_000L;                      // entry 1 minute after the breakout candle opened
         Series5 sx1 = tSeries(x1, dStart);
-        long nowX1 = dStart + EMA20_TF_MS + 30_000L;
+        long nowX1 = dStart + FIVE_MIN_MS + 30_000L;
         check("LONG: candles close above EMA20 -> hold", ema20ExitReason(sx1, nowX1, true, entryMs) == null);
         List<double[]> x2 = new ArrayList<>(x1);
         tAdd(x2, tLast(x2), tEma(x2) - 0.5);                // the next completed candle closes below EMA20
-        Series5 sx2 = tSeries(x2, dStart + EMA20_TF_MS);
-        long nowX2 = dStart + 2 * EMA20_TF_MS + 30_000L;
+        Series5 sx2 = tSeries(x2, dStart + FIVE_MIN_MS);
+        long nowX2 = dStart + 2 * FIVE_MIN_MS + 30_000L;
         String why2 = ema20ExitReason(sx2, nowX2, true, entryMs);
-        check("LONG: a completed 15M candle closes BELOW EMA20 -> exit", why2 != null && why2.contains("below"));
-        check("LONG: the same candle closed BEFORE the entry -> ignored", ema20ExitReason(sx2, nowX2, true, dStart + 2 * EMA20_TF_MS) == null);
+        check("LONG: a completed 5M candle closes BELOW EMA20 -> exit", why2 != null && why2.contains("below"));
+        check("LONG: the same candle closed BEFORE the entry -> ignored", ema20ExitReason(sx2, nowX2, true, dStart + 2 * FIVE_MIN_MS) == null);
         List<double[]> x3 = new ArrayList<>(x1);
         double e3 = tEma(x3), l3 = tLast(x3);
         x3.add(new double[]{l3, l3 + 0.05, e3 - 1.0, e3 + 0.5});   // wick far below EMA20 but the candle CLOSES above it
-        Series5 sx3 = tSeries(x3, dStart + EMA20_TF_MS);
+        Series5 sx3 = tSeries(x3, dStart + FIVE_MIN_MS);
         check("LONG: intrabar dip below EMA20 with a close above it -> NO exit", ema20ExitReason(sx3, nowX2, true, entryMs) == null);
         Series5 mx2 = mirrorSeries(sx2, 100.0), mx1 = mirrorSeries(sx1, 100.0);
         String whyM = ema20ExitReason(mx2, nowX2, false, entryMs);
-        check("SHORT: a completed 15M candle closes ABOVE EMA20 -> exit", whyM != null && whyM.contains("above"));
+        check("SHORT: a completed 5M candle closes ABOVE EMA20 -> exit", whyM != null && whyM.contains("above"));
         check("SHORT: candles close below EMA20 -> hold", ema20ExitReason(mx1, nowX1, false, entryMs) == null);
-        check("exit never fires on missing / stale data", ema20ExitReason(null, nowX2, true, entryMs) == null && ema20ExitReason(sx2, nowX2 + 20 * EMA20_TF_MS, true, entryMs) == null);
+        check("exit never fires on missing / stale data", ema20ExitReason(null, nowX2, true, entryMs) == null && ema20ExitReason(sx2, nowX2 + 20 * FIVE_MIN_MS, true, entryMs) == null);
 
         // --- switch back to the previous strategy ---
         EMA20_STRATEGY_ACTIVE = false;
