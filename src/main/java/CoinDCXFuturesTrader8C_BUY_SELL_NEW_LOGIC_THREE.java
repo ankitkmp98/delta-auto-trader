@@ -373,7 +373,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final double EMA20_MAX_BREAK_EXT_ATR5 = pickD(1.0, 1.5, 2.0);
     // EXIT: a COMPLETED EMA20_TF (15M) candle that closes below EMA20 (LONG) / above EMA20 (SHORT) closes the position. Works next to SL / TP / break-even /
     // trailing / portfolio (nothing of them is touched). false = positions are managed by those modules only.
-    static final boolean EMA20_EXIT_ENABLED = true;
+    static final boolean EMA20_EXIT_ENABLED = false;
     static final long    EMA20_EXIT_CHECK_INTERVAL_MS = 20_000L; // how often open positions are checked for the EMA20 exit (a 15M candle closes every 900 s)
 
     // 1H developing Marubozu candle
