@@ -81,22 +81,22 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 5.0;
-    static final double  FIXED_TP_PERCENT = 8.0;
+    static final double  FIXED_SL_PERCENT = 1.0;
+    static final double  FIXED_TP_PERCENT = 1.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
-    static final boolean BREAKEVEN_ENABLED = false;           // MASTER SWITCH: false = break-even / profit-lock OFF
-    static final double  BREAKEVEN_TRIGGER_PERCENT = 4.0;    // favourable move (% of entry) that activates break-even
-    static final double  PROFIT_LOCK_PERCENT       = 3.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
+    static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
+    static final double  BREAKEVEN_TRIGGER_PERCENT = 0.75;    // favourable move (% of entry) that activates break-even
+    static final double  PROFIT_LOCK_PERCENT       = 0.3;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
-    static final boolean TRAILING_ENABLED = false;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
-    static final double  TRAIL_ACTIVATION_PERCENT = 4.5;     // trailing starts after price moves this % in profit
-    static final double  TRAIL_STEP_PERCENT       = 0.3;     // SL/TP are moved only when price advanced this % beyond the last trail point
+    static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
+    static final double  TRAIL_ACTIVATION_PERCENT = 0.75;     // trailing starts after price moves this % in profit
+    static final double  TRAIL_STEP_PERCENT       = 0.001;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 5_000L; // how often open positions are checked for trailing
     static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
     static final long    TRAIL_VERIFY_DELAY_MS    = 800;  // wait before reading the position back after an update
@@ -373,7 +373,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final double EMA20_MAX_BREAK_EXT_ATR5 = pickD(1.0, 1.5, 2.0);
     // EXIT: a COMPLETED EMA20_TF (15M) candle that closes below EMA20 (LONG) / above EMA20 (SHORT) closes the position. Works next to SL / TP / break-even /
     // trailing / portfolio (nothing of them is touched). false = positions are managed by those modules only.
-    static final boolean EMA20_EXIT_ENABLED = true;
+    static final boolean EMA20_EXIT_ENABLED = false;
     static final long    EMA20_EXIT_CHECK_INTERVAL_MS = 20_000L; // how often open positions are checked for the EMA20 exit (a 15M candle closes every 900 s)
 
     // 1H developing Marubozu candle
