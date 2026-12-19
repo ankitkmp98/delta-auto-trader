@@ -420,7 +420,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static boolean EMA_X_HTF_ACTIVE = EMA_X_HTF_ENABLED;      // runtime copy (only the self-tests switch it)
     static final long    EMA_X_HTF_MS = HOUR_MS;
     static final String  EMA_X_HTF_NAME = "1H";
-    static final int     EMA_X_HTF_CROSS_LOOKBACK = 1;
+    static final int     EMA_X_HTF_CROSS_LOOKBACK = 0;
     static final int     EMA_X_HTF_MIN_BARS = 60;             // closed 1H candles needed (HIST_5M = 1800 5M candles = 150 1H candles)
 
     // =========================================================================
