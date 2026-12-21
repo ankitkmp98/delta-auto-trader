@@ -2815,6 +2815,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 System.out.println("SIGNAL CANCELLED - " + pair + " - portfolio gate: " + pg);
                 return false;
             }
+            isLong = !isLong; // change kiya hai to swap buy and sell orders
             double tickSize = getTickSize(pair);
             SlTp pre = computeFixedSlTp(isLong, currentPrice, tickSize);
             if (!pre.ok) {
