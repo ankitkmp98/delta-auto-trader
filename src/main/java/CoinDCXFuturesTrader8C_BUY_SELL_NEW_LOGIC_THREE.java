@@ -476,7 +476,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   LONG  (green): upper wick = high - close   must be <= this x range   (candle closes at / near its HIGH)
     //   SHORT (red)  : lower wick = close - low    must be <= this x range   (candle closes at / near its LOW)
     //   0.05 = at most 5 % of the candle range, 0 = no tail at all, >= MARU_MAX_WICK_RATIO = same as the general wick rule
-    static final double MARU_MAX_CLOSE_WICK_RATIO = 0.15;
+    static final double MARU_MAX_CLOSE_WICK_RATIO = 0.25;
     static final double MARU_MIN_BODY_ATR    = pickD(0.60, 0.50, 0.35);  // body >= this x 1H ATR(14)
     static final double ST1H_MAX_DIST_ATR    = pickD(1.50, 1.75, 2.50);  // |price - 1H Supertrend line| <= this x 1H ATR
     static final double MARU_MAX_RANGE_ATR   = pickD(6.0, 6.0, 8.0);                                 // developing 1H range above this x ATR = abnormal candle
