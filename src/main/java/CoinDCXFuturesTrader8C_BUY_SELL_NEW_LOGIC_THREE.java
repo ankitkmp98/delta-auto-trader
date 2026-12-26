@@ -104,8 +104,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
     static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
-    static final double  BREAKEVEN_TRIGGER_PERCENT = 2.0;    // favourable move (% of entry) that activates break-even
-    static final double  PROFIT_LOCK_PERCENT       = 1.5;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
+    static final double  BREAKEVEN_TRIGGER_PERCENT = 1.2;    // favourable move (% of entry) that activates break-even
+    static final double  PROFIT_LOCK_PERCENT       = 0.15;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
@@ -286,7 +286,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // 4H colour rule. true  = literal specification: SHORT needs 4H Supertrend GREEN, LONG needs 4H Supertrend RED.
     //                  false = conventional trend: SHORT needs 4H RED, LONG needs 4H GREEN.
     // (the 1H Supertrend is ALWAYS opposite to the trade side: SHORT = 1H GREEN line below price, LONG = 1H RED line above price)
-    static final boolean ST4H_COLOUR_LITERAL = true;
+    static final boolean ST4H_COLOUR_LITERAL = false;
 
     static final int    ATR_PERIOD_1H        = 14;
 
@@ -532,7 +532,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final int    MAX_SIGNAL_ATTEMPTS_PER_1H = 6;                             // order attempts (cancelled / unfilled / failed revalidation) per 1H candle
 
     // BTC market direction filter for altcoins (NOT used by the 1H Marubozu strategy -> off, no extra BTC requests)
-    static final boolean BTC_FILTER_ENABLED = false;
+    static final boolean BTC_FILTER_ENABLED = true;
     static final boolean BTC_HARD_BLOCK_ON_OPPOSITE = true;     // BTC clearly against the trade side = no entry (false = just 0 points)
     static final String  BTC_PAIR = "B-BTC_USDT";
     static final long    BTC_CACHE_MS = 60_000L;
