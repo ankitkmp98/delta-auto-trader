@@ -1,4 +1,5 @@
-// niche ka candle solid candle pick krta hai bina tail wala
+// // niche ka code tail wala candle pick krta hai
+
 // ACTIVE LONG / SHORT DECISION = [NEW-9] BALANCED REVERSAL: 1H Supertrend (opposite) + 15M Supertrend + 15M EMA10/20 cross + 5M EMA10/20 + 1H Marubozu + 5M breakout
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -97,21 +98,21 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 1.0;
-    static final double  FIXED_TP_PERCENT = 10.0;
+    static final double  FIXED_SL_PERCENT = 8.0;
+    static final double  FIXED_TP_PERCENT = 6.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
     static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
-    static final double  BREAKEVEN_TRIGGER_PERCENT = 2.75;    // favourable move (% of entry) that activates break-even
+    static final double  BREAKEVEN_TRIGGER_PERCENT = 5.0;    // favourable move (% of entry) that activates break-even
     static final double  PROFIT_LOCK_PERCENT       = 1.5;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
     static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
-    static final double  TRAIL_ACTIVATION_PERCENT = 3.0;     // trailing starts after price moves this % in profit
+    static final double  TRAIL_ACTIVATION_PERCENT = 5.0;     // trailing starts after price moves this % in profit
     static final double  TRAIL_STEP_PERCENT       = 0.25;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 1_000L; // how often open positions are checked for trailing
     static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
@@ -472,11 +473,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // 1H developing Marubozu candle
     static final double MARU_MIN_BODY_RATIO  = pickD(0.80, 0.70, 0.60);  // body / range
     static final double MARU_MAX_WICK_RATIO  = pickD(0.05, 0.15, 0.25);  // upper wick AND lower wick, each / range
-    // [NEW-11] wick on the CLOSING side of the Marubozu (no tail where the candle closed):
-    //   LONG  (green): upper wick = high - close   must be <= this x range   (candle closes at / near its HIGH)
-    //   SHORT (red)  : lower wick = close - low    must be <= this x range   (candle closes at / near its LOW)
-    //   0.05 = at most 5 % of the candle range, 0 = no tail at all, >= MARU_MAX_WICK_RATIO = same as the general wick rule
-    static final double MARU_MAX_CLOSE_WICK_RATIO = 0.25;
     static final double MARU_MIN_BODY_ATR    = pickD(0.60, 0.50, 0.35);  // body >= this x 1H ATR(14)
     static final double ST1H_MAX_DIST_ATR    = pickD(1.50, 1.75, 2.50);  // |price - 1H Supertrend line| <= this x 1H ATR
     static final double MARU_MAX_RANGE_ATR   = pickD(6.0, 6.0, 8.0);                                 // developing 1H range above this x ATR = abnormal candle
@@ -532,7 +528,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final int    MAX_SIGNAL_ATTEMPTS_PER_1H = 6;                             // order attempts (cancelled / unfilled / failed revalidation) per 1H candle
 
     // BTC market direction filter for altcoins (NOT used by the 1H Marubozu strategy -> off, no extra BTC requests)
-    static final boolean BTC_FILTER_ENABLED = true;
+    static final boolean BTC_FILTER_ENABLED = false;
     static final boolean BTC_HARD_BLOCK_ON_OPPOSITE = true;     // BTC clearly against the trade side = no entry (false = just 0 points)
     static final String  BTC_PAIR = "B-BTC_USDT";
     static final long    BTC_CACHE_MS = 60_000L;
@@ -1073,14 +1069,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         if (m.bodyRatio < MARU_MIN_BODY_RATIO) { m.code = "bodyRatio"; m.reason = L(String.format("body/range %.1f%% < %.0f%%", m.bodyRatio * 100, MARU_MIN_BODY_RATIO * 100)); return m; }
         if (m.upperRatio > MARU_MAX_WICK_RATIO) { m.code = "upperWick"; m.reason = L(String.format("upper wick %.1f%% > %.0f%%", m.upperRatio * 100, MARU_MAX_WICK_RATIO * 100)); return m; }
         if (m.lowerRatio > MARU_MAX_WICK_RATIO) { m.code = "lowerWick"; m.reason = L(String.format("lower wick %.1f%% > %.0f%%", m.lowerRatio * 100, MARU_MAX_WICK_RATIO * 100)); return m; }
-        // [NEW-11] closing-side tail: LONG = upper wick, SHORT = lower wick
-        double closeWick = dir < 0 ? m.lowerRatio : m.upperRatio;
-        if (closeWick > MARU_MAX_CLOSE_WICK_RATIO + 1e-12) {
-            m.code = "closeWick";
-            m.reason = L(String.format("%s wick %.1f%% > %.0f%% (%s Marubozu must close at its %s, no tail)", dir < 0 ? "lower" : "upper", closeWick * 100,
-                    MARU_MAX_CLOSE_WICK_RATIO * 100, dir < 0 ? "RED" : "GREEN", dir < 0 ? "LOW" : "HIGH"));
-            return m;
-        }
         if (m.bodyAtr < MARU_MIN_BODY_ATR) { m.code = "bodyAtr"; m.reason = L(String.format("body %.2f x ATR < %.2f x ATR", m.bodyAtr, MARU_MIN_BODY_ATR)); return m; }
         if (m.distAtr > ST1H_MAX_DIST_ATR) { m.code = "stDistance"; m.reason = L(String.format("price is %.2f x ATR from the Supertrend line (max %.2f)", m.distAtr, ST1H_MAX_DIST_ATR)); return m; }
         m.ok = true; m.code = "ok";
@@ -1204,7 +1192,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     // shape-only rejections of the Marubozu check (waived when MARU_SHAPE_REQUIRED = false)
     static boolean marubozuShapeCode(String code) {
-        return code.equals("bodyRatio") || code.equals("upperWick") || code.equals("lowerWick") || code.equals("closeWick") || code.equals("bodyAtr") || code.equals("stDistance");
+        return code.equals("bodyRatio") || code.equals("upperWick") || code.equals("lowerWick") || code.equals("bodyAtr") || code.equals("stDistance");
     }
 
     // ---- 5M trigger of ONE candidate confirmation candle (index Lc of the closed-candle arrays) ----
@@ -4558,7 +4546,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         } finally { EMA_X_ACTIVE = keepX; REV_EMA_ACTIVE = keepRev; EMA20_STRATEGY_ACTIVE = keepE20; }
         selfTestRevEma();
         selfTestMaruPair();
-        selfTestCloseWick();
         selfTestEmaX();
         selfTestPortfolio();
 
@@ -4933,22 +4920,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         } finally { EMA_X_ACTIVE = keepX; EMA_X_HTF_ACTIVE = keepH; EMA_X_LTF_ACTIVE = keepL; }
         selfTestEmaXHtf();
         selfTestEmaXLtf();
-    }
-
-    // [NEW-11] closing-side tail of the Marubozu
-    static void selfTestCloseWick() {
-        System.out.println("[Test] Marubozu closing-side tail (LONG upper wick, SHORT lower wick) <= " + (MARU_MAX_CLOSE_WICK_RATIO * 100) + "% of range");
-        double atr = 1.0;
-        // LONG: red Supertrend line above price, green candle open 100 -> close 101, low 99.95
-        Setup1H lOk = evalMarubozu(1, 100.0, 101.0, 99.95, 101.0, 101.0, 101.2, false, atr);
-        check("LONG green candle closing AT its high (no upper tail) -> ok", lOk.ok);
-        Setup1H lTail = evalMarubozu(1, 100.0, 101.2, 99.95, 101.0, 101.0, 101.5, false, atr);
-        check("LONG green candle with an upper tail -> rejected (closeWick)", !lTail.ok && lTail.code.equals("closeWick"));
-        // SHORT: green Supertrend line below price, red candle open 101 -> close 100
-        Setup1H sOk = evalMarubozu(-1, 101.0, 101.05, 100.0, 100.0, 100.0, 99.8, true, atr);
-        check("SHORT red candle closing AT its low (no lower tail) -> ok", sOk.ok);
-        Setup1H sTail = evalMarubozu(-1, 101.0, 101.05, 99.8, 100.0, 100.0, 99.5, true, atr);
-        check("SHORT red candle with a lower tail -> rejected (closeWick)", !sTail.ok && sTail.code.equals("closeWick"));
     }
 
     // [NEW-10] candle pair rule
@@ -5502,10 +5473,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         long nowPv = hs + 50 * MIN_MS + 30_000L;
         Eval ePv = evaluateFull(sPv, sPv.c[sPv.n - 1] - 0.02, 5_000, nowPv, 1);
         why(ePv);
-        // [NEW-11] the small bounce leaves a lower tail on the developing RED 1H candle: with the strict closing-side tail rule it is rejected
-        if (MARU_MAX_CLOSE_WICK_RATIO < MARU_MAX_WICK_RATIO)
-            check("bounce leaves a lower tail on the RED 1H Marubozu -> rejected by the closing-side tail rule", ePv.signal.equals("NO TRADE") && ePv.code.endsWith("closeWick"));
-        else if (TRIG5_ALLOW_PREV_CANDLE && ENTRY_PROFILE >= 1) check("last closed 5M candle is a small bounce, the one before closed below the swing low -> SHORT from the previous candle",
+        if (TRIG5_ALLOW_PREV_CANDLE && ENTRY_PROFILE >= 1) check("last closed 5M candle is a small bounce, the one before closed below the swing low -> SHORT from the previous candle",
                 ePv.signal.equals("SELL") && ePv.trigger.equals("BREAKOUT") && ePv.reason.contains("previous 5M candle"));
         else if (!TRIG5_ALLOW_PREV_CANDLE) check("TRIG5_ALLOW_PREV_CANDLE=false: the same market gives NO TRADE (trigger)", ePv.signal.equals("NO TRADE") && ePv.code.equals("trigger"));
         Eval ePvFade = evaluateFull(sPv, sPv.o[sPv.n - 2] + 0.01, 5_000, nowPv, 1);
