@@ -286,7 +286,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // 4H colour rule. true  = literal specification: SHORT needs 4H Supertrend GREEN, LONG needs 4H Supertrend RED.
     //                  false = conventional trend: SHORT needs 4H RED, LONG needs 4H GREEN.
     // (the 1H Supertrend is ALWAYS opposite to the trade side: SHORT = 1H GREEN line below price, LONG = 1H RED line above price)
-    static final boolean ST4H_COLOUR_LITERAL = false;
+    static final boolean ST4H_COLOUR_LITERAL = true;
 
     static final int    ATR_PERIOD_1H        = 14;
 
