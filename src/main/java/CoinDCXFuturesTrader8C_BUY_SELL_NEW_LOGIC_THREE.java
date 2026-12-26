@@ -1,4 +1,5 @@
 // // niche ka code tail wala candle pick krta hai
+// [NEW-13] BTC 24H FILTER: LONG skipped when BTC fell >= 5% in 24h, SHORT skipped when BTC rose >= 5% (BTC_24H_FILTER_ENABLED / BTC_24H_BLOCK_PERCENT)
 
 // ACTIVE LONG / SHORT DECISION = [NEW-9] BALANCED REVERSAL: 1H Supertrend (opposite) + 15M Supertrend + 15M EMA10/20 cross + 5M EMA10/20 + 1H Marubozu + 5M breakout
 import org.json.JSONArray;
@@ -531,6 +532,19 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean BTC_FILTER_ENABLED = false;
     static final boolean BTC_HARD_BLOCK_ON_OPPOSITE = true;     // BTC clearly against the trade side = no entry (false = just 0 points)
     static final String  BTC_PAIR = "B-BTC_USDT";
+    // =========================================================================
+    // [NEW-13] BTC 24H FILTER (works with the active Supertrend / Marubozu decision)
+    //   BTC move over the last 24 hours = last CLOSED 5M close of B-BTC_USDT vs the close 288 candles (24 h) earlier.
+    //   LONG  is skipped when BTC FELL  >= BTC_24H_BLOCK_PERCENT in the last 24 h  (whole market falling against the LONG)
+    //   SHORT is skipped when BTC ROSE  >= BTC_24H_BLOCK_PERCENT in the last 24 h  (whole market rising against the SHORT)
+    //   Otherwise nothing changes. BTC data missing / stale -> the filter does NOT block (logged), the rest of the checks still run.
+    //   Checked in stage 2 (every scan) and again in the pre-order revalidation (it re-runs evaluateFull).
+    //   Backtest 26 Nov - 26 Dec 2026 (506 coins, SL 8 / TP 6 / BE 5->1.5 / trail 5/0.25, 100 positions):
+    //   Rs 9,515 without -> Rs 16,067 with the 5 % filter, about 9 % fewer trades; 2 % ... 7 % all gave Rs 15,000 - 16,500.
+    // =========================================================================
+    static final boolean BTC_24H_FILTER_ENABLED = true;
+    static final double  BTC_24H_BLOCK_PERCENT  = 5.0;
+    static final int     BTC_24H_CANDLES        = 288;           // 288 x 5M = 24 hours
     static final long    BTC_CACHE_MS = 60_000L;
 
     static final double EPS = 1e-12;
@@ -1588,6 +1602,13 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         if (r.setupDev == null || !r.setupDev.ok || !(r.st1Line > 0) || !(r.atr1h > 0)) { fail(r, "noSetup", TFCFG.setup + " Supertrend / ATR not available (stage 1 missing)"); return; }
         if (!(price > 0) || Double.isInfinite(price)) { fail(r, "noPrice", "no valid price"); return; }
 
+        // ---- [NEW-13] BTC 24h filter: no LONG into a BTC crash, no SHORT into a BTC rally ----
+        if (BTC_24H_ACTIVE) {
+            Double bm = BTC24H_SOURCE.apply(nowMs);
+            String bp = btc24hProblem(dir, bm == null ? Double.NaN : bm);
+            if (bp != null) { fail(r, "btc24h_against", bp); return; }
+        }
+
         // ---- 1H: developing Marubozu from the latest live OHLC ----
         Dev cur = developingTf(s, nowMs, price, r.setupDev.tf, r.setupDev.tfMs);
         r.cur1h = cur;
@@ -2170,6 +2191,48 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     private static long btcAt = 0;
     private static int btcBiasCached = BTC_UNAVAILABLE;
 
+    // ---- [NEW-13] BTC 24h move ----
+    // % move of BTC over the last 24 h from a 5M series (last CLOSED candle vs 288 candles earlier). NaN = not enough / stale data.
+    static double btc24hMoveOf(Series5 s, long nowMs) {
+        if (s == null || s.n == 0) return Double.NaN;
+        long cur5 = alignedStart(nowMs, FIVE_MIN_MS, 0L);
+        int end = closedEnd(s, cur5);
+        if (end <= BTC_24H_CANDLES || s.t[end - 1] < cur5 - 2 * FIVE_MIN_MS) return Double.NaN;      // too short / stale
+        int a = end - 1, b = end - 1 - BTC_24H_CANDLES;
+        if (s.t[a] - s.t[b] > (BTC_24H_CANDLES + 6) * FIVE_MIN_MS) return Double.NaN;               // big gap in the BTC data
+        if (!(s.c[b] > 0) || !(s.c[a] > 0)) return Double.NaN;
+        return (s.c[a] / s.c[b] - 1.0) * 100.0;
+    }
+
+    private static double btc24hCached = Double.NaN;
+    private static long   btc24hAt = 0;
+    private static long   btc24hLogAt = 0;
+    // live source: BTC series of the bot, cached for BTC_CACHE_MS (one BTC request per minute at most)
+    static double liveBtc24hMove(long nowMs) {
+        if (btc24hAt == 0 || nowMs - btc24hAt >= BTC_CACHE_MS) {
+            double m = Double.NaN;
+            try { m = btc24hMoveOf(getSeries(BTC_PAIR, nowMs), nowMs); } catch (Exception e) { System.err.println("[BTC24H] " + e.getMessage()); }
+            btc24hCached = m; btc24hAt = nowMs;
+            if (nowMs - btc24hLogAt >= 15 * 60_000L) {
+                btc24hLogAt = nowMs;
+                System.out.println(Double.isNaN(m) ? "  [BTC24H] BTC 24h move UNAVAILABLE - filter not blocking"
+                        : String.format("  [BTC24H] BTC 24h move = %+.2f%% (block LONG if <= -%.1f%%, SHORT if >= +%.1f%%)", m, BTC_24H_BLOCK_PERCENT, BTC_24H_BLOCK_PERCENT));
+            }
+        }
+        return btc24hCached;
+    }
+    // replaceable source (the self-tests use a fixed value instead of the network)
+    static java.util.function.LongFunction<Double> BTC24H_SOURCE = CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE::liveBtc24hMove;
+    static boolean BTC_24H_ACTIVE = BTC_24H_FILTER_ENABLED;
+
+    // null = allowed; otherwise the reason. move = BTC % move over 24 h (NaN = unknown -> allowed).
+    static String btc24hProblem(int dir, double move) {
+        if (!BTC_24H_ACTIVE || Double.isNaN(move)) return null;
+        if (dir > 0 && move <= -BTC_24H_BLOCK_PERCENT) return String.format("BTC fell %.2f%% in 24h (>= %.1f%%) - LONG skipped", -move, BTC_24H_BLOCK_PERCENT);
+        if (dir < 0 && move >=  BTC_24H_BLOCK_PERCENT) return String.format("BTC rose %.2f%% in 24h (>= %.1f%%) - SHORT skipped", move, BTC_24H_BLOCK_PERCENT);
+        return null;
+    }
+
     private static int btcFor(String pair, long nowMs) {
         if (!BTC_FILTER_ENABLED || BTC_PAIR.equals(pair)) return BTC_NA;
         if (btcAt == 0 || nowMs - btcAt >= BTC_CACHE_MS) {
@@ -2590,6 +2653,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     public static void main(String[] args) {
         if (args.length > 0 && "--selftest".equals(args[0])) {
+            BTC24H_SOURCE = ms -> Double.NaN;                    // [NEW-13] offline tests: BTC unknown = filter never blocks unless a test sets a value
             System.exit(selfTest() ? 0 : 1);
             return;
         }
@@ -5253,6 +5317,20 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         Eval eS = evaluateFull(sS, pxS, 5_000, now, 1);
         why(eS);
         check("all conditions satisfied -> SHORT", eS.signal.equals("SELL") && decisionOf(eS).equals("SHORT"));
+        {   // [NEW-13] BTC 24h filter on the same SHORT setup
+            java.util.function.LongFunction<Double> keepSrc = BTC24H_SOURCE;
+            try {
+                BTC24H_SOURCE = ms -> +6.0;
+                Eval b1 = evaluateFull(sS, pxS, 5_000, now, 1);
+                check("BTC rose 6% in 24h -> the same SHORT is skipped (btc24h_against)", b1.signal.equals("NO TRADE") && b1.code.equals("btc24h_against"));
+                BTC24H_SOURCE = ms -> +4.0;
+                check("BTC rose 4% (< 5%) -> SHORT still taken", evaluateFull(sS, pxS, 5_000, now, 1).signal.equals("SELL"));
+                BTC24H_SOURCE = ms -> -6.0;
+                check("BTC fell 6% -> SHORT is WITH the market -> taken", evaluateFull(sS, pxS, 5_000, now, 1).signal.equals("SELL"));
+                BTC24H_SOURCE = ms -> Double.NaN;
+                check("BTC data unavailable -> filter does not block", evaluateFull(sS, pxS, 5_000, now, 1).signal.equals("SELL"));
+            } finally { BTC24H_SOURCE = keepSrc; }
+        }
         check("4H and 1H Supertrend GREEN (completed bars), 1H line below price", eS.dev[3] != null && eS.dev[3].stBull && eS.dev[0] != null && eS.dev[0].stBull && eS.st1Line < pxS);
         check("developing 1H candle is a RED Marubozu (body >= " + (int) (MARU_MIN_BODY_RATIO * 100) + "%, wicks <= " + (int) (MARU_MAX_WICK_RATIO * 100) + "%)",
                 eS.maru != null && eS.maru.ok && eS.cur1h != null && eS.cur1h.colour == -1 && eS.maru.bodyRatio >= MARU_MIN_BODY_RATIO
@@ -5270,6 +5348,26 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         Eval eL = evaluateFull(sL, pxL, 5_000, now, -1);
         why(eL);
         check("mirrored market -> LONG", eL.signal.equals("BUY") && decisionOf(eL).equals("LONG"));
+        {   // [NEW-13] BTC 24h filter on the mirrored LONG setup
+            java.util.function.LongFunction<Double> keepSrc = BTC24H_SOURCE;
+            try {
+                BTC24H_SOURCE = ms -> -6.0;
+                Eval b2 = evaluateFull(sL, pxL, 5_000, now, 1);
+                check("BTC fell 6% in 24h -> the same LONG is skipped (btc24h_against)", b2.signal.equals("NO TRADE") && b2.code.equals("btc24h_against"));
+                BTC24H_SOURCE = ms -> -5.0;
+                check("BTC fell exactly 5% -> LONG skipped (limit included)", evaluateFull(sL, pxL, 5_000, now, 1).code.equals("btc24h_against"));
+                BTC24H_SOURCE = ms -> +6.0;
+                check("BTC rose 6% -> LONG is WITH the market -> taken", evaluateFull(sL, pxL, 5_000, now, 1).signal.equals("BUY"));
+            } finally { BTC24H_SOURCE = keepSrc; }
+        }
+        {   // [NEW-13] 24h move from a BTC 5M series
+            long nowB = (1_760_000_000_000L / FIVE_MIN_MS) * FIVE_MIN_MS + 30_000L;
+            Series5 bs = new Series5(400);
+            for (int i = 0; i < 400; i++) { bs.t[i] = nowB - 30_000L - (long) (400 - i) * FIVE_MIN_MS; double px = 100.0 - 0.02 * i; bs.o[i] = px; bs.h[i] = px + 0.01; bs.l[i] = px - 0.01; bs.c[i] = px; bs.v[i] = 1; }
+            double mv = btc24hMoveOf(bs, nowB), expect = (bs.c[399] / bs.c[399 - 288] - 1) * 100;
+            check("BTC 24h move = last closed close vs 288 candles earlier", Math.abs(mv - expect) < 1e-9 && mv < -5.0);
+            check("too little BTC history -> unknown (NaN)", Double.isNaN(btc24hMoveOf(new Series5(10), nowB)));
+        }
         check("4H and 1H Supertrend RED, 1H line above price, developing candle GREEN", eL.dev[3] != null && !eL.dev[3].stBull && !eL.dev[0].stBull && eL.st1Line > pxL && eL.cur1h != null && eL.cur1h.colour == 1);
         check("15M EMA9 > EMA21, 5M breakout above the swing high", eL.ema9 > eL.ema21 && eL.trigger.equals("BREAKOUT") && eL.brkLevel < pxL);
         check("same 1H signal candle id for both directions", eL.candleOpen == hs);
