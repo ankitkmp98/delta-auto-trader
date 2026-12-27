@@ -28,8 +28,8 @@ import java.util.stream.Stream;
 //   2. 15M CONFIRMATION (closed 15M candles):
 //        LONG : Supertrend(10,3) GREEN  AND  EMA10 crossed above EMA20 within the last MOMO_CROSS_LOOKBACK candles and is still above
 //        SHORT: Supertrend(10,3) RED    AND  EMA10 crossed below EMA20 within the last MOMO_CROSS_LOOKBACK candles and is still below
-//   3. 5M ENTRY: the last closed 5M candle is bullish (LONG) / bearish (SHORT); entry when the next 5M candle breaks its HIGH / LOW
-//        at the live price, at most MOMO_MAX_CHASE_ATR x ATR(14, 5M) beyond it.
+//   3. 5M ENTRY: the newest of the last MOMO_TRIGGER_LOOKBACK closed 5M candles that is bullish (LONG) / bearish (SHORT); entry when the
+//        live price breaks its HIGH / LOW, at most MOMO_MAX_CHASE_ATR x ATR(14, 5M) beyond it.
 //   EXIT (unchanged): fixed SL / TP (% of the actual average entry), break-even + profit lock and dynamic trailing per position,
 //        portfolio V2 (hard target, breakeven, trailing floor, max loss, close-all) - see the switches below.
 //   One open position per symbol, no automatic reversal, MAX_OPEN_POSITIONS respected.
@@ -139,7 +139,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Capital configuration (unchanged except leverage)
     // =========================================================================
     private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 11;        // was 6
+    private static final int    LEVERAGE     = 10;        // was 6
     static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
@@ -168,16 +168,17 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final double  MOMO_CHANGE_24H = 6.0;
     static final int     MOMO_TOP_GAINERS = 20;               // per timeframe
     static final int     MOMO_TOP_LOSERS  = 20;               // per timeframe
-    static final double  MOMO_MIN_SCANNED_FRACTION = 0.60;    // share of the symbol list that must have a fresh change before the ranking is trusted
-    static final long    MOMO_RANK_FRESH_MS = 5 * 60_000L;    // a recorded change is used in the ranking for this long
+    static final double  MOMO_MIN_SCANNED_FRACTION = 0.30;    // share of the symbol list that must have a fresh change before the ranking is trusted
+    static final long    MOMO_RANK_FRESH_MS = 30 * 60_000L;   // a recorded change is used in the ranking for this long (a full scan can take several minutes)
     // 15M confirmation
     static final int     MOMO_ST_PERIOD = 10;
     static final double  MOMO_ST_MULTIPLIER = 3.0;
     static final int     MOMO_EMA_FAST = 10;
     static final int     MOMO_EMA_SLOW = 20;
-    static final int     MOMO_CROSS_LOOKBACK = 4;             // EMA10/EMA20 cross within the last this-many closed 15M candles
+    static final int     MOMO_CROSS_LOOKBACK = 8;             // EMA10/EMA20 cross within the last this-many closed 15M candles (8 = 2 hours)
     // 5M entry
-    static final double  MOMO_MAX_CHASE_ATR = 0.50;           // live price at most this x ATR(5M) beyond the trigger candle high / low
+    static final double  MOMO_MAX_CHASE_ATR = 1.00;           // live price at most this x ATR(5M) beyond the trigger candle high / low
+    static final int     MOMO_TRIGGER_LOOKBACK = 2;           // trigger candle = the newest of the last this-many closed 5M candles in trade colour
 
     // =========================================================================
     // Entry safety
@@ -2636,9 +2637,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         String p15 = momo15mProblem(s, nowMs, dir);
         if (p15 != null) { fail(r, "momo_15m", side + " momentum (" + r.tfsHit + ") but " + p15); return 0; }
 
-        // ---- 3. 5M trigger candle = last CLOSED 5M candle in trade colour ----
-        int k = end - 1;
-        if (dir > 0 ? !(s.c[k] > s.o[k]) : !(s.c[k] < s.o[k])) { fail(r, "momo_trigColour", "last closed 5M candle is not " + (dir > 0 ? "bullish" : "bearish")); return 0; }
+        // ---- 3. 5M trigger candle = newest of the last MOMO_TRIGGER_LOOKBACK CLOSED 5M candles in trade colour ----
+        int k = -1;
+        for (int i = end - 1; i >= end - MOMO_TRIGGER_LOOKBACK; i--)
+            if (dir > 0 ? s.c[i] > s.o[i] : s.c[i] < s.o[i]) { k = i; break; }
+        if (k < 0) { fail(r, "momo_trigColour", "none of the last " + MOMO_TRIGGER_LOOKBACK + " closed 5M candles is " + (dir > 0 ? "bullish" : "bearish")); return 0; }
         double[] cl = Arrays.copyOf(s.c, end), hi = Arrays.copyOf(s.h, end), lo = Arrays.copyOf(s.l, end);
         double[] atr = calcATRSeries(hi, lo, cl, 14);
         r.atr5 = atr[end - 1];
@@ -2917,7 +2920,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         check("a gainer is never a SHORT candidate", momoRankProblem("G29", -1, t, 61) != null);
         check("24H alone (OR) qualifies a symbol", momoRankProblem("D", 1, t, 61) == null);
         check("scanner warm-up blocks the ranking", momoRankProblem("G29", 1, t, 1000) != null);
-        MOMO_SCAN.put("OLD", new double[]{0, 50, 0, 0, t - 10 * 60_000L});
+        MOMO_SCAN.put("OLD", new double[]{0, 50, 0, 0, t - MOMO_RANK_FRESH_MS - 60_000L});
         check("a stale record is ignored", momoRankProblem("OLD", 1, t, 61) != null && momoRankProblem("G29", 1, t, 61) == null);
         MOMO_SCAN.clear();
 
@@ -2942,6 +2945,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
 
 }
+
 
 
 
