@@ -316,7 +316,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean TF_1H_ENABLED  = true;
     static final boolean TF_2H_ENABLED  = false;
     static final boolean TF_3H_ENABLED  = false;
-    static final boolean TF_4H_ENABLED  = fallse;
+    static final boolean TF_4H_ENABLED  = false;
 
     static final String  SETUP_TF = "1H";
 
