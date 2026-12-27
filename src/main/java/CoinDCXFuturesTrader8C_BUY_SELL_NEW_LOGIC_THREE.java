@@ -529,7 +529,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final int    MAX_SIGNAL_ATTEMPTS_PER_1H = 6;                             // order attempts (cancelled / unfilled / failed revalidation) per 1H candle
 
     // BTC market direction filter for altcoins (NOT used by the 1H Marubozu strategy -> off, no extra BTC requests)
-    static final boolean BTC_FILTER_ENABLED = true;
+    static final boolean BTC_FILTER_ENABLED = false;
     static final boolean BTC_HARD_BLOCK_ON_OPPOSITE = true;     // BTC clearly against the trade side = no entry (false = just 0 points)
     static final String  BTC_PAIR = "B-BTC_USDT";
     // =========================================================================
