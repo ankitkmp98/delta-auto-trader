@@ -30,9 +30,8 @@ import java.util.stream.Stream;
 //        SHORT: Supertrend(10,3) RED    AND  EMA10 crossed below EMA20 within the last MOMO_CROSS_LOOKBACK candles and is still below
 //   3. 5M ENTRY: the last closed 5M candle is bullish (LONG) / bearish (SHORT); entry when the next 5M candle breaks its HIGH / LOW
 //        at the live price, at most MOMO_MAX_CHASE_ATR x ATR(14, 5M) beyond it.
-//   4. SL = most recent confirmed 5M swing low (LONG) / swing high (SHORT) -/+ MOMO_SL_BUFFER_ATR x ATR(14, 5M),
-//        distance from the actual entry MOMO_MIN_SL_PERCENT .. MOMO_MAX_SL_PERCENT, otherwise no trade.
-//      TP = actual entry +/- MOMO_RISK_REWARD x risk (1:2).
+//   EXIT (unchanged): fixed SL / TP (% of the actual average entry), break-even + profit lock and dynamic trailing per position,
+//        portfolio V2 (hard target, breakeven, trailing floor, max loss, close-all) - see the switches below.
 //   One open position per symbol, no automatic reversal, MAX_OPEN_POSITIONS respected.
 //
 //   Offline tests:  java -cp <classes>:<org.json jar> CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE --selftest
@@ -41,60 +40,78 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
 
     // =========================================================================
-    // Execution mode  (false = PAPER. Switch to true only after the paper results look right)
+    // Execution mode  (false = PAPER. Switch to true only after paper results are good)
     // =========================================================================
-    static final boolean LIVE_TRADING_ENABLED = true;
+    static final boolean LIVE_TRADING_ENABLED = true;   // NEW STRATEGY: paper-test first, switch to true only after the paper results look right
 
     // =========================================================================
-    // MOMO v2 strategy
+    // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
+    // (reduced from 10 / 25)
     // =========================================================================
-    static final boolean MOMO_ENABLE_LONG  = true;
-    static final boolean MOMO_ENABLE_SHORT = true;
-    // rolling % change thresholds (OR condition)
-    static final double  MOMO_CHANGE_15M = 1.0;
-    static final double  MOMO_CHANGE_1H  = 2.0;
-    static final double  MOMO_CHANGE_4H  = 4.0;
-    static final double  MOMO_CHANGE_24H = 6.0;
-    static final int     MOMO_TOP_GAINERS = 20;               // per timeframe
-    static final int     MOMO_TOP_LOSERS  = 20;               // per timeframe
-    static final double  MOMO_MIN_SCANNED_FRACTION = 0.60;    // share of the symbol list that must have a fresh change before the ranking is trusted
-    static final long    MOMO_RANK_FRESH_MS = 5 * 60_000L;    // a recorded change is used in the ranking for this long
-    // 15M confirmation
-    static final int     MOMO_ST_PERIOD = 10;
-    static final double  MOMO_ST_MULTIPLIER = 3.0;
-    static final int     MOMO_EMA_FAST = 10;
-    static final int     MOMO_EMA_SLOW = 20;
-    static final int     MOMO_CROSS_LOOKBACK = 4;             // EMA10/EMA20 cross within the last this-many closed 15M candles
-    // 5M entry
-    static final double  MOMO_MAX_CHASE_ATR = 0.50;           // live price at most this x ATR(5M) beyond the trigger candle high / low
-    // structure SL / 1:2 TP
-    static final int     MOMO_PIVOT_LEFT = 2, MOMO_PIVOT_RIGHT = 2;
-    static final int     MOMO_SWING_LOOKBACK = 36;            // closed 5M candles searched for the swing (3 hours)
-    static final double  MOMO_SL_BUFFER_ATR = 0.10;           // buffer below / above the swing, x ATR(14, 5M)
-    static final double  MOMO_MIN_SL_PERCENT = 1.0;
-    static final double  MOMO_MAX_SL_PERCENT = 3.0;
-    static final double  MOMO_RISK_REWARD = 2.0;
-    static final long    MOMO_SL_VALID_MS = 10 * 60_000L;     // structure SL stored at the signal is used for orders placed within this time
+    static final double  FIXED_SL_PERCENT = 2.0;
+    static final double  FIXED_TP_PERCENT = 10.0;
 
     // =========================================================================
-    // Entry safety
+    // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
-    static final int     VOLUME_AVG_BARS = 20;
-    static final boolean ENTRY_LIQUIDITY_CHECK_ENABLED = true;
-    static final double  ENTRY_MIN_AVG_5M_NOTIONAL_USDT = 300.0;   // avg 5M volume x price
-    static final long    ENTRY_MAX_PRICE_AGE_MS = 120_000L;        // last trade older than this = stale / illiquid
-    static final boolean ENTRY_SPREAD_CHECK_ENABLED = true;        // pre-order order-book check
-    static final double  ENTRY_MAX_SPREAD_PCT = 0.20;
-    static final double  ENTRY_MIN_BOOK_NOTIONAL_USDT = 200.0;
-    static final boolean ENTRY_REQUIRE_SPREAD_DATA = false;        // true = no order when the order book cannot be read
-    static final int     ORDERBOOK_DEPTH = 10;
-    static final double  ENTRY_SPIKE_JUMP_PCT = 3.0;               // live price this % away from the last close = abnormal jump
-    static final int     MAX_SIGNAL_ATTEMPTS_PER_1H = 2;
+    static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
+    static final double  BREAKEVEN_TRIGGER_PERCENT = 3.0;    // favourable move (% of entry) that activates break-even
+    static final double  PROFIT_LOCK_PERCENT       = 1.5;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
+    // =========================================================================
+    // Dynamic trailing SL / TP  (LIVE mode only)
+    // =========================================================================
+    static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
+    static final double  TRAIL_ACTIVATION_PERCENT = 3.0;     // trailing starts after price moves this % in profit
+    static final double  TRAIL_STEP_PERCENT       = 0.25;     // SL/TP are moved only when price advanced this % beyond the last trail point
+    static final long    TRAIL_CHECK_INTERVAL_MS  = 1_000L; // how often open positions are checked for trailing
+    static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
+    static final long    TRAIL_VERIFY_DELAY_MS    = 500;  // wait before reading the position back after an update
+    static final long    TRAIL_RETRY_BACKOFF_MS   = 5_000L; // after a failed update, wait before trying again
+    static final long    TRAIL_STATUS_LOG_MS      = 60_000L; // status log per position at most once per this interval
+    static final double  TRAIL_ENTRY_MISMATCH_PCT = 0.3;     // saved state whose entry differs more than this from the exchange = old/other position
     static final String  TRADE_STATE_FILE = "trade_state_v4.json";
 
     // =========================================================================
-    // API configuration
+    // PORTFOLIO MANAGEMENT V2  (LIVE and PAPER)                                              [NEW]
+    //   All portfolio percentages are % of the BASIS = your CURRENT LOCKED MARGIN (no capital value needs to be configured):
+    //     LOCKED MARGIN = sum over all open positions of |qty| * avgEntry / leverage   (read live from the exchange positions)
+    //     e.g. locked margin INR 5000: 3% = INR 150, 4% = 200, 5% = 250  -> the targets scale automatically as positions open/close
+    //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
+    // =========================================================================
+    static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = false;    // hard target: close ALL when NET portfolio profit >= target
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 1.5;     // 3.0 / 4.0 / 5.0 ...
+    // (basis = current locked margin, computed live - there is no capital constant to set)
+    static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
+
+    static final boolean PORTFOLIO_BREAKEVEN_ENABLED         = false;
+    static final double  PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT = 5.0; // net profit (% of basis) that activates portfolio protection
+    static final double  PORTFOLIO_BREAKEVEN_LOCK_PERCENT    = 3.0; // protected net profit floor (% of basis) once activated. 0 = true breakeven after costs
+
+    static final boolean PORTFOLIO_TRAILING_ENABLED            = false;
+    static final double  PORTFOLIO_TRAILING_ACTIVATION_PERCENT = 5.0;  // trailing starts when the peak net profit reaches this (% of basis)
+    static final double  PORTFOLIO_TRAILING_GIVEBACK_PERCENT   = 20.0; // allowed giveback = this % OF THE PEAK profit: floor = max(lock, peak - peak*giveback)
+    static final long    PORTFOLIO_TRAILING_CHECK_INTERVAL_MS  = 5_000L; // the portfolio pass runs every min(CHECK, TRAILING_CHECK) ms
+
+    static final boolean PORTFOLIO_MAX_LOSS_ENABLED            = false;
+    static final double  PORTFOLIO_MAX_LOSS_PERCENT            = 10.0;  // close ALL + pause entries when net loss reaches this (% of basis)
+    static final int     PORTFOLIO_MAX_OPEN_POSITIONS          = 100;    // no new entry above this many open positions (<= 0 disables)
+
+    static final long    PORTFOLIO_REENTRY_PAUSE_MS      = 0L; //30_000L;      // cooldown after a successful close-all
+    static final long    PORTFOLIO_RISK_PAUSE_MS         = 15L * 60_000L; // entry pause after a PORTFOLIO_RISK_LIMIT exit
+    static final double  PORTFOLIO_FEE_RATE_PERCENT      = 0.05;         // estimated taker fee per side (% of notional) - VERIFY your CoinDCX tier
+    static final double  PORTFOLIO_FEE_GST_PERCENT       = 18.0;         // GST on fees (% of the fee) - set 0 if not applicable to you
+    static final long    PORTFOLIO_CLOSE_RETRY_INTERVAL_MS   = 6_000L;   // min gap between two close requests for the same position
+    static final long    PORTFOLIO_CLOSE_VERIFY_DELAY_MS     = 1_500L;   // wait before reading positions back after close requests
+    static final long    PORTFOLIO_LIQUIDATION_LOOP_MAX_MS   = 600_000L; // a running liquidation is retried this long per cycle, then every cycle
+    static final long    PORTFOLIO_STATUS_LOG_MS         = 60_000L;      // status log at most once per this interval
+    static final String  PORTFOLIO_STATE_FILE            = "portfolio_state_v1.json";
+    static final long    POSITIONS_CACHE_MS              = 1_000L;       // positions snapshot shared by the trailing + portfolio passes
+    static final long    PRICE_CACHE_MS                  = 1_000L;       // live price shared by the trailing + portfolio passes
+
+
+    // =========================================================================
+    // API configuration (unchanged)
     // =========================================================================
     private static final String API_KEY    = System.getenv("DELTA_API_KEY");
     private static final String API_SECRET = System.getenv("DELTA_API_SECRET");
@@ -119,10 +136,10 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     private static final long POSITION_ID_RETRY_DELAY_MS = 1500L;
 
     // =========================================================================
-    // Capital
+    // Capital configuration (unchanged except leverage)
     // =========================================================================
-    private static final double FIXED_MARGIN = 1000.0;   // notional INR value per trade
-    private static final int    LEVERAGE     = 10;
+    private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
+    private static final int    LEVERAGE     = 11;        // was 6
     static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
@@ -132,7 +149,51 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final long FIVE_MIN_MS    = 5 * MIN_MS;
     static final long FIFTEEN_MIN_MS = 15 * MIN_MS;
     static final long HOUR_MS        = 60 * MIN_MS;
+    static final long TWO_HOUR_MS    = 2 * HOUR_MS;
+    static final long THREE_HOUR_MS  = 3 * HOUR_MS;
+    static final long FOUR_HOUR_MS   = 4 * HOUR_MS;
+    // 15M/1H/2H/3H/4H buckets are epoch(UTC)-aligned plus this offset. VERIFY the 3H candles against the CoinDCX chart;
+    // the offset must stay a multiple of 15 minutes.
     static final long HTF_ALIGN_OFFSET_MS = 0L;
+
+    // =========================================================================
+    // MOMO v2 strategy
+    // =========================================================================
+    static final boolean MOMO_ENABLE_LONG  = true;
+    static final boolean MOMO_ENABLE_SHORT = true;
+    // rolling % change thresholds (OR condition)
+    static final double  MOMO_CHANGE_15M = 1.0;
+    static final double  MOMO_CHANGE_1H  = 2.0;
+    static final double  MOMO_CHANGE_4H  = 4.0;
+    static final double  MOMO_CHANGE_24H = 6.0;
+    static final int     MOMO_TOP_GAINERS = 20;               // per timeframe
+    static final int     MOMO_TOP_LOSERS  = 20;               // per timeframe
+    static final double  MOMO_MIN_SCANNED_FRACTION = 0.60;    // share of the symbol list that must have a fresh change before the ranking is trusted
+    static final long    MOMO_RANK_FRESH_MS = 5 * 60_000L;    // a recorded change is used in the ranking for this long
+    // 15M confirmation
+    static final int     MOMO_ST_PERIOD = 10;
+    static final double  MOMO_ST_MULTIPLIER = 3.0;
+    static final int     MOMO_EMA_FAST = 10;
+    static final int     MOMO_EMA_SLOW = 20;
+    static final int     MOMO_CROSS_LOOKBACK = 4;             // EMA10/EMA20 cross within the last this-many closed 15M candles
+    // 5M entry
+    static final double  MOMO_MAX_CHASE_ATR = 0.50;           // live price at most this x ATR(5M) beyond the trigger candle high / low
+
+    // =========================================================================
+    // Entry safety
+    // =========================================================================
+    static final int     VOLUME_AVG_BARS = 20;
+    static final boolean ENTRY_LIQUIDITY_CHECK_ENABLED = true;
+    static final double  ENTRY_MIN_AVG_5M_NOTIONAL_USDT = 300.0;   // avg 5M volume x price
+    static final long    ENTRY_MAX_PRICE_AGE_MS = 120_000L;        // last trade older than this = stale / illiquid
+    static final boolean ENTRY_SPREAD_CHECK_ENABLED = true;        // pre-order order-book check
+    static final double  ENTRY_MAX_SPREAD_PCT = 0.20;
+    static final double  ENTRY_MIN_BOOK_NOTIONAL_USDT = 200.0;
+    static final boolean ENTRY_REQUIRE_SPREAD_DATA = false;        // true = no order when the order book cannot be read
+    static final int     ORDERBOOK_DEPTH = 10;
+    static final double  ENTRY_SPIKE_JUMP_PCT = 3.0;               // live price this % away from the last close = abnormal jump
+    static final int     MAX_SIGNAL_ATTEMPTS_PER_1H = 6;      // order attempts per symbol + direction per trigger candle
+
 
 
     // =========================================================================
@@ -145,7 +206,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final int SCAN_FETCH_5M = 80;     // small request every minute for the newest 5M candles
 
     // =========================================================================
-
     // Timing / duplicate protection
     // =========================================================================
     static final long COOLDOWN_MS      = 2L * 60 * 1000L;
@@ -160,6 +220,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     private static final double LIMIT_ORDER_BUFFER_PCT = 0.0005;
 
+
     static class TradeInfo {
         boolean isLong;
         double entry, sl, tp;           // sl / tp = the levels the bot believes are currently on the exchange
@@ -167,17 +228,23 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         double maxPrice, minPrice;      // highest / lowest price seen since entry
         long openedMs;
         String ctx = "";
-        double qty;                     // absolute position quantity
+        // ---- trailing state (persisted) ----
+        boolean trailActive;            // activation level reached
+        double trailRef;                // last price point SL/TP were trailed to (activation level until the first shift)
+        long lastTrailMs;
+        boolean beDone;                 // break-even / profit-lock already handled for this trade (persisted)
+        double qty;                     // absolute position quantity (persisted; used for the portfolio realized-PnL estimate)
+        // ---- runtime only (NOT persisted) ----
+        long nextTrailTryMs;
+        long lastStatusLogMs;
     }
-
     static class PaperTrade {
         boolean isLong;
-        double qty;                     // simulated quantity
+        double qty;                     // simulated quantity (portfolio PnL in PAPER mode)
         double entry, sl, tp;
         long openedMs;
         String ctx = "";
     }
-
     private static final Map<String, TradeInfo> tradeState = new ConcurrentHashMap<>();
     static String tradeStateFile = TRADE_STATE_FILE;        // the self-tests redirect this so they can never touch the real state file
     static boolean selfTestMode = false;                    // true only inside --selftest (no CSV / state-file writes to the live files)
@@ -185,7 +252,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     private static final Map<String, JSONObject> instrumentCache = new ConcurrentHashMap<>();
     private static long lastCacheUpdate = 0;
     private static final Map<String, Long> lastTradeTime = new ConcurrentHashMap<>();
-    private static final Map<String, Long> lastSignalCandle = new ConcurrentHashMap<>();   // key pair|dir -> 1H signal candle that already produced an entry
+    private static final Map<String, Long> lastSignalCandle = new ConcurrentHashMap<>();   // key pair|dir -> trigger candle that already produced an entry
     private static final Map<String, Integer> signalAttempts = new ConcurrentHashMap<>();  // key pair|dir|trigger candle -> order attempts
 
     private static final String[] COIN_SYMBOLS =    
@@ -238,14 +305,111 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             .map(s -> "B-" + s + "_USDT")
             .toArray(String[]::new);
 
-    // =========================================================================
-
     private static long lastRequestAt = 0;
 
     // ---- hourly history cache: refreshed at most once per UTC hour, incrementally when possible ----
     private static final Map<String, Series5> histCache = new ConcurrentHashMap<>();
 
     private static final Map<String, Long> histHour = new ConcurrentHashMap<>();
+
+    // =========================================================================
+    // DYNAMIC TRAILING SL / TP  (LIVE)   [UNCHANGED]
+    //   - the exchange is the source of truth for the CURRENT SL/TP (so manual edits are respected)
+    //   - SL and TP are replaced in ONE create_tpsl call (never cancelled first -> position is never unprotected)
+    //   - TP/SL attached to a position are exit-only by nature (they can only reduce/close that position)
+    // =========================================================================
+    private static long lastTrailPassMs = 0;
+
+    // One positions snapshot shared by the trailing pass and the portfolio pass (max age in ms; 0 = always fetch).
+    private static Map<String, JSONObject> posCache = null;
+
+    private static long posCacheAt = 0;
+
+    // Live price shared by the trailing pass and the portfolio pass (short TTL, so no duplicate price calls).
+    private static final Map<String, double[]> priceCache = new ConcurrentHashMap<>();   // pair -> {price, fetchedAtMs}
+
+    // =========================================================================
+    // PORTFOLIO MANAGEMENT V2  (one combined portfolio: hard target, breakeven, trailing floor, max loss, close-all)
+    //
+    //   UNITS: everything is computed in USDT (the quote currency of price/PnL) and converted with USDT_INR_RATE only for
+    //          INR display. Leveraged notional is NEVER used as a basis.
+    //   NET PnL = unrealized gross PnL - estimated entry fees - estimated exit fees - funding + realized PnL of the cycle
+    //   BASIS   = current LOCKED MARGIN = sum over open positions of |qty|*avg/leverage (live, no configured capital)
+    //   Everything runs on the MAIN thread (cooperatively, between symbol evaluations): no second thread can send a conflicting
+    //   order / close / SL-TP request.
+    // =========================================================================
+    static final String EXIT_HARD_TP    = "PORTFOLIO_HARD_TP";
+
+    static final String EXIT_BREAKEVEN  = "PORTFOLIO_BREAKEVEN";
+
+    static final String EXIT_TRAILING   = "PORTFOLIO_TRAILING_SL";
+
+    static final String EXIT_RISK_LIMIT = "PORTFOLIO_RISK_LIMIT";
+
+    static PortfolioParams PARAMS = new PortfolioParams();
+
+    static PortfolioState pState = new PortfolioState();
+
+    static String portfolioStateFile = PORTFOLIO_STATE_FILE;
+
+    // ---- runtime (not persisted) ----
+    private static long lastPortfolioCheckMs = 0, portfolioLastLogMs = 0, portfolioIncompleteLogMs = 0;
+
+    private static boolean portfolioBusy = false;
+
+    private static double portfolioDeployedMarginUsdt = 0;
+
+    private static int portfolioOpenCount = 0;
+
+    private static long portfolioSnapshotMs = 0;
+
+    private static final Map<String, Long> closeRequestedAt = new HashMap<>();
+
+    private static final Map<String, Integer> closeAttempts = new HashMap<>();
+
+    // pair -> portfolio exit reason, for positions closed by a close-all (used to label the trade log)
+    private static final Map<String, String> portfolioClosedPairs = new ConcurrentHashMap<>();
+
+    static final PortfolioOps LIVE_OPS = new PortfolioOps() {
+        public Map<String, PosRec> fetchOpen()      { return toRecs(getOpenPositionsMapCached(POSITIONS_CACHE_MS)); }
+        public Map<String, PosRec> fetchOpenFresh() { invalidatePositionsCache(); return toRecs(getOpenPositionsMapCached(0)); }
+        public double price(String pair)            { return getLivePrice(pair); }
+        public boolean close(PosRec p, String why)  { boolean ok = closePosition(p.id); invalidatePositionsCache(); return ok; }
+        public void sleep(long ms)                  { sleepMs(ms); }
+        public long now()                           { return System.currentTimeMillis(); }
+        public void closedAccounting(Set<String> openPairs) { handleClosedTrades(openPairs, CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE::getLivePrice); }
+        public boolean persist()                    { return true; }
+    };
+
+    static final PortfolioOps PAPER_OPS = new PortfolioOps() {
+        private Map<String, PosRec> snap() {
+            Map<String, PosRec> out = new LinkedHashMap<>();
+            for (Map.Entry<String, PaperTrade> en : paperTrades.entrySet()) {
+                PaperTrade t = en.getValue();
+                if (t.qty <= 0) continue;
+                PosRec r = new PosRec();
+                r.pair = en.getKey(); r.id = en.getKey(); r.q = t.isLong ? t.qty : -t.qty; r.avg = t.entry; r.lev = LEVERAGE;
+                out.put(r.pair, r);
+            }
+            return out;
+        }
+        public Map<String, PosRec> fetchOpen()      { return snap(); }
+        public Map<String, PosRec> fetchOpenFresh() { return snap(); }
+        public double price(String pair)            { return getLivePrice(pair); }
+        public boolean close(PosRec p, String why) {
+            double px = getLivePrice(p.pair);
+            PaperTrade t = paperTrades.get(p.pair);
+            if (t == null) return true;
+            if (!(px > 0)) return false;
+            logPaperClosed(p.pair, t, why, px);
+            paperTrades.remove(p.pair);
+            return true;
+        }
+        public void sleep(long ms)                  { }
+        public long now()                           { return System.currentTimeMillis(); }
+        public void closedAccounting(Set<String> openPairs) { }
+        public boolean persist()                    { return false; }
+    };
 
     // =========================================================================
     // Compact 5M series (arrays, so a long history for ~500 symbols stays small in memory)
@@ -283,7 +447,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // =========================================================================
-    // SL / TP result
+    // Fixed SL / TP from the ACTUAL average entry price
     // =========================================================================
     static class SlTp {
         boolean ok;
@@ -292,11 +456,105 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // =========================================================================
+    // Dynamic trailing — pure calculation (no I/O, unit-tested in --selftest)   [UNCHANGED]
+    // =========================================================================
+    static class TrailStep {
+        boolean active;          // trailing active after this evaluation
+        boolean justActivated;   // activation level reached in this evaluation
+        double  activationRef;   // trail reference right after activation (= activation price level)
+        boolean move;            // true -> SL and TP should be moved to newSl / newTp
+        double  shift;           // price distance both levels move by
+        double  newSl, newTp, newRef;
+        String  reason = "";
+    }
+
+    // =========================================================================
+    // Break-even + Profit Lock — pure calculation (no I/O)   [UNCHANGED]
+    // =========================================================================
+    static class BeStep {
+        boolean reached;         // trigger level reached by the favourable extreme
+        boolean move;            // true -> SL should be moved to newSl (TP unchanged)
+        double  trigger, lockSl, newSl;
+        String  reason = "";
+    }
+
+    // =========================================================================
     // Quantity: precision, minimum quantity / notional validation
     // =========================================================================
     static class QtyResult {
         double qty;
         String reason = "";
+    }
+
+    // ---- all tunables in one object so the pure logic can be unit-tested with other values ----
+    static class PortfolioParams {
+        boolean targetEnabled = PORTFOLIO_PROFIT_TARGET_ENABLED;
+        double  targetPct = PORTFOLIO_PROFIT_TARGET_PERCENT;
+        boolean beEnabled = PORTFOLIO_BREAKEVEN_ENABLED;
+        double  beTrigPct = PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT, beLockPct = PORTFOLIO_BREAKEVEN_LOCK_PERCENT;
+        boolean trEnabled = PORTFOLIO_TRAILING_ENABLED;
+        double  trActPct = PORTFOLIO_TRAILING_ACTIVATION_PERCENT, trGivebackPct = PORTFOLIO_TRAILING_GIVEBACK_PERCENT;
+        boolean maxLossEnabled = PORTFOLIO_MAX_LOSS_ENABLED;
+        double  maxLossPct = PORTFOLIO_MAX_LOSS_PERCENT;
+        double  feeRatePct = PORTFOLIO_FEE_RATE_PERCENT, gstPct = PORTFOLIO_FEE_GST_PERCENT;
+        double feeFactor() { return feeRatePct / 100.0 * (1.0 + gstPct / 100.0); }
+        boolean anyEnabled() { return targetEnabled || beEnabled || trEnabled || maxLossEnabled; }
+    }
+
+    // ---- persisted cycle state ----
+    static class PortfolioState {
+        long   cycleId;
+        long   cycleStartMs;            // 0 = no active cycle
+        double peakNet;                 // highest NET portfolio PnL of the cycle (USDT)
+        boolean beActive, trailActive, floorActive;
+        double floor;                   // protected net profit floor (USDT) - never decreases within a cycle
+        String floorSource = "";        // BREAKEVEN / TRAILING
+        double realizedNet;             // estimated realized PnL (net of fees) of positions closed individually in this cycle
+        boolean liquidating;
+        String  liquidationReason = "";
+        long    liquidationStartMs;
+        int     liquidationRounds;
+        double  liquidationNet;         // net PnL snapshot at the moment the exit fired
+        long    reentryUntilMs, riskPauseUntilMs;
+        String  lastExitReason = "";
+        double  lastFinalPnl;
+        long    lastCycleEndMs;
+    }
+
+    // ---- pure calculations (no I/O, unit-tested) ----
+    static class PosView { String pair; double q, avg, px, lev, funding; }
+
+    static class PortfolioMetrics {
+        int n;
+        double margin, gross, entryFees, exitFees, funding, realized, net, basis;
+        double targetAmt, beTrigAmt, beLockAmt, trActAmt, maxLossAmt;
+    }
+
+    static class PortfolioDecision {
+        String exitReason;                       // null = hold
+        String detail = "";
+        boolean stateChanged;
+        final List<String> events = new ArrayList<>();
+    }
+
+    // =========================================================================
+    // Exchange abstraction (LIVE and PAPER implement it; the self-tests use a scripted fake)
+    // =========================================================================
+    static class PosRec {
+        String pair, id = "";
+        double q, avg, lev;
+        boolean open() { return Math.abs(q) > 0; }
+    }
+
+    interface PortfolioOps {
+        Map<String, PosRec> fetchOpen();                 // may be a <=1.5s cached snapshot; null = API failure
+        Map<String, PosRec> fetchOpenFresh();            // never cached; null = API failure
+        double price(String pair);                       // <= 0 = unavailable
+        boolean close(PosRec p, String reason);          // true = close request accepted
+        void sleep(long ms);
+        long now();
+        void closedAccounting(Set<String> openPairs);    // bookkeeping of positions that closed on their own
+        boolean persist();
     }
 
     static String fmtTime(long ms) { return Instant.ofEpochMilli(ms).toString(); }
@@ -611,7 +869,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // =========================================================================
-    // Exchange plumbing
+    // Exchange plumbing (unchanged)
     // =========================================================================
     private static void initInstrumentCache() {
         try {
@@ -932,6 +1190,85 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return true;
     }
 
+    static SlTp computeFixedSlTp(boolean isLong, double entry, double tick) {
+        SlTp r = new SlTp();
+        if (entry <= 0 || Double.isNaN(entry)) { r.reason = "invalid entry price"; return r; }
+        double slRaw = isLong ? entry * (1 - FIXED_SL_PERCENT / 100.0) : entry * (1 + FIXED_SL_PERCENT / 100.0);
+        double tpRaw = isLong ? entry * (1 + FIXED_TP_PERCENT / 100.0) : entry * (1 - FIXED_TP_PERCENT / 100.0);
+        double sl = roundToTick(slRaw, tick), tp = roundToTick(tpRaw, tick);
+        if (isLong ? (sl >= entry || tp <= entry) : (sl <= entry || tp >= entry)) {
+            r.reason = "SL/TP collapsed onto entry after tick rounding";
+            return r;
+        }
+        r.ok = true; r.sl = sl; r.tp = tp; r.risk = Math.abs(entry - sl);
+        return r;
+    }
+
+    // extreme = highest price since entry (LONG) / lowest price since entry (SHORT).
+    // ref     = last trail point (only meaningful when active == true).
+    // SL and TP are shifted by the SAME price difference, so the SL<->TP gap never changes; never backward.
+    static TrailStep computeTrail(boolean isLong, double entry, double sl, double tp, double extreme,
+                                  boolean active, double ref, double tick) {
+        TrailStep r = new TrailStep();
+        r.active = active; r.newSl = sl; r.newTp = tp; r.newRef = ref;
+        if (!(entry > 0) || !(sl > 0) || !(tp > 0) || !(extreme > 0)) { r.reason = "invalid inputs"; return r; }
+        double act = isLong ? entry * (1 + TRAIL_ACTIVATION_PERCENT / 100.0) : entry * (1 - TRAIL_ACTIVATION_PERCENT / 100.0);
+        double tol = entry * 1e-9;
+        if (!r.active) {
+            boolean reached = isLong ? extreme >= act - tol : extreme <= act + tol;
+            if (!reached) { r.reason = String.format("activation not reached (need %.6f, best %.6f)", act, extreme); return r; }
+            r.active = true; r.justActivated = true; r.activationRef = act;
+            ref = act; r.newRef = act;
+        }
+        double delta = isLong ? extreme - ref : ref - extreme;     // favourable distance beyond the last trail point
+        if (delta < ref * TRAIL_STEP_PERCENT / 100.0 - tol) { r.reason = "step not reached"; return r; }
+        double shift = tick > 0 ? Math.floor(delta / tick + 1e-9) * tick : delta;   // whole ticks only
+        if (!(shift > 0)) { r.reason = "shift rounds to 0 ticks"; return r; }
+        double newSl = roundToTick(isLong ? sl + shift : sl - shift, tick);
+        double newTp = roundToTick(isLong ? tp + shift : tp - shift, tick);
+        if (isLong ? (newSl <= sl || newTp <= tp) : (newSl >= sl || newTp >= tp)) { r.reason = "would not move in the favourable direction"; return r; }
+        r.move = true; r.shift = shift; r.newSl = newSl; r.newTp = newTp;
+        r.newRef = isLong ? ref + shift : ref - shift;
+        r.reason = "step reached";
+        return r;
+    }
+
+    // extreme = highest price since entry (LONG) / lowest price since entry (SHORT).
+    // SL is only ever moved in the profitable direction (LONG: up, SHORT: down); never backwards.
+    static BeStep computeBreakeven(boolean isLong, double entry, double sl, double extreme, double tick) {
+        BeStep r = new BeStep();
+        r.newSl = sl;
+        if (!(entry > 0) || !(sl > 0) || !(extreme > 0)) { r.reason = "invalid inputs"; return r; }
+        r.trigger = isLong ? entry * (1 + BREAKEVEN_TRIGGER_PERCENT / 100.0) : entry * (1 - BREAKEVEN_TRIGGER_PERCENT / 100.0);
+        double lockRaw = isLong ? entry * (1 + PROFIT_LOCK_PERCENT / 100.0) : entry * (1 - PROFIT_LOCK_PERCENT / 100.0);
+        r.lockSl = roundToTick(lockRaw, tick);
+        double tol = entry * 1e-9;
+        r.reached = isLong ? extreme >= r.trigger - tol : extreme <= r.trigger + tol;
+        if (!r.reached) { r.reason = String.format("break-even trigger not reached (need %.6f, best %.6f)", r.trigger, extreme); return r; }
+        boolean better = isLong ? r.lockSl > sl : r.lockSl < sl;
+        if (!better || !priceDiffers(r.lockSl, sl, tick)) { r.reason = "SL already at or beyond the lock level"; return r; }
+        r.move = true; r.newSl = r.lockSl; r.reason = "move SL to lock level";
+        return r;
+    }
+
+    // true when two prices differ by more than half a tick (exchange values are compared with this)
+    static boolean priceDiffers(double a, double b, double tick) {
+        return Math.abs(a - b) > Math.max(tick * 0.5, 1e-12);
+    }
+
+    // =========================================================================
+    // Portfolio profit target — pure calculation (no I/O, unit-tested in --selftest)   [NEW]
+    // =========================================================================
+    // signedQty: LONG positive, SHORT negative. Result in the quote currency (USDT).
+    static double positionPnl(double signedQty, double avg, double px) { return (px - avg) * signedQty; }
+
+    // isolated margin = notional / leverage (USDT, same unit as the PnL, so the % never mixes INR and USDT)
+    static double positionMargin(double signedQty, double avg, double lev) { return lev > 0 ? Math.abs(signedQty) * avg / lev : 0; }
+
+    static boolean portfolioTargetReached(double pnl, double margin, double targetPct) {
+        return margin > 0 && pnl / margin * 100.0 >= targetPct - 1e-9;
+    }
+
     // =========================================================================
     // Trade state persistence (survives restarts)
     // =========================================================================
@@ -947,6 +1284,10 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         j.put("minPrice", t.minPrice);
         j.put("openedMs", t.openedMs);
         j.put("ctx", t.ctx == null ? "" : t.ctx);
+        j.put("trailActive", t.trailActive);
+        j.put("trailRef", t.trailRef);
+        j.put("lastTrailMs", t.lastTrailMs);
+        j.put("beDone", t.beDone);
         j.put("qty", t.qty);
         return j;
     }
@@ -963,6 +1304,10 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         t.minPrice = j.optDouble("minPrice", t.entry);
         t.openedMs = j.optLong("openedMs", 0);
         t.ctx = j.optString("ctx", "");
+        t.trailActive = j.optBoolean("trailActive", false);
+        t.trailRef = j.optDouble("trailRef", 0);
+        t.lastTrailMs = j.optLong("lastTrailMs", 0);
+        t.beDone = j.optBoolean("beDone", false);
         t.qty = j.optDouble("qty", 0);
         return t;
     }
@@ -1035,6 +1380,49 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 || l.contains("\"code\":5") || l.startsWith("<");
     }
 
+    private static PortfolioOps currentOps() { return LIVE_TRADING_ENABLED ? LIVE_OPS : PAPER_OPS; }
+
+    private static double newPositionMarginUsdt() { return FIXED_MARGIN / USDT_INR_RATE / LEVERAGE; }
+
+    // snapshot-based portfolio gate (liquidation / cooldowns / position + margin limits). null = entries allowed.
+    private static String portfolioBlockReason(int openCount) {
+        return portfolioEntryBlockedReason(System.currentTimeMillis(), openCount, portfolioDeployedMarginUsdt, newPositionMarginUsdt());
+    }
+
+    private static void runCycle() {
+        Set<String> active;
+        if (LIVE_TRADING_ENABLED) {
+            active = getActivePositions();
+            if (active == null) {
+                System.err.println("Positions API failed — skipping this cycle (no entries, no cleanup).");
+                return;
+            }
+            System.out.println("Active positions: " + active);
+            handleClosedTrades(active);
+            runTrailingPass();
+        } else {
+            active = new HashSet<>();
+            updatePaperTrades();
+        }
+        runPortfolioProfitCheck();              // portfolio V2: target / breakeven / trailing floor / max loss / close-all (does nothing when all OFF)
+        if (portfolioLiquidating()) {
+            System.out.println("Portfolio liquidation in progress — no new entries; retrying until the exchange confirms all positions closed.");
+            drainLiquidation(currentOps());
+            if (LIVE_TRADING_ENABLED) ensureTpSlForOpenPositions();
+            return;
+        }
+
+        String gate = portfolioBlockReason(active.size() + paperTrades.size());
+        if (gate != null) {
+            System.out.println("Portfolio gate — no new entries this cycle: " + gate);
+        } else if (active.size() + paperTrades.size() >= MAX_OPEN_POSITIONS) {
+            System.out.println("MAX_OPEN_POSITIONS reached — skipping entries.");
+        } else {
+            runEntryScan(active);
+        }
+        if (LIVE_TRADING_ENABLED) ensureTpSlForOpenPositions();  // ALWAYS runs — protection never depends on entry filters
+    }
+
     private static void reject(Map<String, Integer> counts, String reason) { counts.merge(reason, 1, Integer::sum); }
 
     // true = an entry (live order / paper trade) was really opened
@@ -1052,10 +1440,10 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // =========================================================================
-    // PAPER trading: simulated entry at the signal price, SL/TP resolved from 1M candles
+    // PAPER trading: simulated entry at the signal price, SL/TP resolved from 1M candles (fixed SL/TP, no trailing)
     // =========================================================================
     private static void paperEntry(String pair, boolean isLong, double price, String ctx) {
-        SlTp s = computeSlTpFor(pair, isLong, price, getTickSize(pair));
+        SlTp s = computeFixedSlTp(isLong, price, getTickSize(pair));
         if (!s.ok) { System.out.println("[PAPER] SKIP - " + pair + " - " + s.reason); return; }
         QtyResult pq = sizeQuantity(FIXED_MARGIN / (price * USDT_INR_RATE), price, INTEGER_QTY_PAIRS.contains(pair), instrumentCache.get(pair));
         if (pq.qty <= 0) { System.out.println("[PAPER] SKIP - " + pair + " - " + pq.reason); return; }
@@ -1096,6 +1484,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                     exitPx = px > 0 ? px : p.entry;
                 }
                 if (result != null) {
+                    if (PARAMS.anyEnabled() && p.qty > 0) portfolioAddRealized(estimateRealizedNet(p.isLong, p.qty, p.entry, exitPx, PARAMS));
                     logPaperClosed(pair, p, result, exitPx);
                     it.remove();
                 }
@@ -1127,7 +1516,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // =========================================================================
-    // LIVE order execution: revalidation, order, fill check, SL / TP from the actual fill, state persistence
+    // LIVE order execution — unchanged except the revalidation call at the top and state persistence at the end
     // =========================================================================
     private static boolean executeEntry(String pair, boolean isLong, String ctx, Set<String> active) {
         try {
@@ -1138,9 +1527,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 System.out.println("SIGNAL CANCELLED - " + pair + " - " + rv.reason);
                 return false;
             }
+            // Portfolio gate with FRESH exchange numbers (liquidation / cooldown / max positions / max deployed margin).
+            String pg = portfolioGateFresh();
+            if (pg != null) {
+                System.out.println("SIGNAL CANCELLED - " + pair + " - portfolio gate: " + pg);
+                return false;
+            }
             // isLong = !isLong; // change kiya hai to swap buy and sell orders
             double tickSize = getTickSize(pair);
-            SlTp pre = computeSlTpFor(pair, isLong, currentPrice, tickSize);
+            SlTp pre = computeFixedSlTp(isLong, currentPrice, tickSize);
             if (!pre.ok) {
                 System.out.println("SKIP - " + pair + " - " + pre.reason);
                 return false;
@@ -1153,7 +1548,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             }
             double qty = q.qty;
 
-            System.out.println("\n==== " + pair + " — " + (isLong ? "LONG" : "SHORT") + " (" + "MOMO v2: momentum scanner + 15M Supertrend / EMA10-20 + 5M trigger break" + ") ====");
+            System.out.println("\n==== " + pair + " — " + (isLong ? "LONG" : "SHORT") + " (" + "MOMO v2: momentum scanner + 15M Supertrend / EMA10-20 cross + 5M trigger break" + ") ====");
             System.out.printf("  Price=%.6f preSL=%.6f preTP=%.6f | Qty=%.6f Lev=%dx%n", currentPrice, pre.sl, pre.tp, qty, LEVERAGE);
 
             String side = isLong ? "buy" : "sell";
@@ -1166,6 +1561,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             String orderId = orderResp.getString("id");
             System.out.println("  Order placed! id=" + orderId);
             lastTradeTime.put(pair, System.currentTimeMillis());
+            invalidatePositionsCache();
 
             double entry = getEntryPrice(pair, orderId);
             if (entry <= 0) {
@@ -1204,7 +1600,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             }
             System.out.printf("  Entry confirmed: avg=%.6f filledQty=%.6f (requested %.6f)%n", avgEntry, filledQty, qty);
 
-            SlTp fin = computeSlTpFor(pair, isLong, avgEntry, tickSize);   // from the ACTUAL fill price
+            SlTp fin = computeFixedSlTp(isLong, avgEntry, tickSize);
             String posId = pos.optString("id", null);
             if (posId == null) posId = getPositionId(pair);
             if (!fin.ok) {
@@ -1213,8 +1609,9 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 return false;
             }
             System.out.println("[ENTRY] " + pair + " Side=" + (isLong ? "LONG" : "SHORT"));
-            System.out.printf("  Entry=%.6f SL=%.6f TP=%.6f Risk=%.6f SL%%=%.2f TP%%=%.2f (1:%.1f)%n",
-                    avgEntry, fin.sl, fin.tp, fin.risk, Math.abs(avgEntry - fin.sl) / avgEntry * 100, Math.abs(fin.tp - avgEntry) / avgEntry * 100, MOMO_RISK_REWARD);
+            System.out.printf("  Entry=%.6f SL=%.6f TP=%.6f Risk=%.6f SL%%=%.2f TP%%=%.2f | trailing=%s%n",
+                    avgEntry, fin.sl, fin.tp, fin.risk, FIXED_SL_PERCENT, FIXED_TP_PERCENT,
+                    TRAILING_ENABLED ? "armed (activates at " + TRAIL_ACTIVATION_PERCENT + "% profit)" : "disabled");
 
             if (posId == null) {
                 System.out.println("  Position ID not found after retries — safety sweep will handle it");
@@ -1233,6 +1630,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             tradeState.put(pair, trade);
             saveTradeState();
             active.add(pair);
+            portfolioDeployedMarginUsdt += newPositionMarginUsdt();
+            invalidatePositionsCache();
             return true;
         } catch (Exception e) {
             System.err.println("executeEntry " + pair + ": " + e.getMessage());
@@ -1286,13 +1685,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     private static void handleClosedTrades(Set<String> active) {
         handleClosedTrades(active, CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE::getLastPrice);
     }
-    // priceFn gives the last price of a pair
+    // priceFn gives the last price of a pair (the portfolio pass shares its cached prices; the self-tests inject a fake)
     static void handleClosedTrades(Set<String> active, java.util.function.ToDoubleFunction<String> priceFn) {
         boolean removed = false;
         for (Iterator<Map.Entry<String, TradeInfo>> it = tradeState.entrySet().iterator(); it.hasNext();) {
             Map.Entry<String, TradeInfo> en = it.next();
             if (active.contains(en.getKey())) continue;
             double px = priceFn.applyAsDouble(en.getKey());
+            // positions closed on their own (SL / TP / trailing) are booked into the portfolio cycle as realized PnL
+            if (!portfolioClosedPairs.containsKey(en.getKey())) portfolioRecordIndividualClose(en.getKey(), en.getValue(), px);
             logClosedTrade(en.getKey(), en.getValue(), px);
             it.remove();
             removed = true;
@@ -1315,12 +1716,14 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     private static synchronized void logClosedTrade(String pair, TradeInfo t, double lastPx) {
-        String exit = classifyExit(t, lastPx);
+        // positions closed by the portfolio profit target are labelled explicitly instead of guessed from the price
+        String pr = portfolioClosedPairs.remove(pair);      // set when the position was closed by a portfolio close-all
+        String exit = pr != null ? pr : classifyExit(t, lastPx);
         double[] m = mfeMaeR(t);
         long heldMin = t.openedMs > 0 ? (System.currentTimeMillis() - t.openedMs) / 60_000L : -1;
-        System.out.printf("[CLOSED] %s %s exit=%s entry=%.6f initialSl=%.6f finalSl=%.6f finalTp=%.6f lastPx=%.6f held=%dmin MFE=%.2fR MAE=%.2fR | %s%n",
+        System.out.printf("[CLOSED] %s %s exit=%s entry=%.6f initialSl=%.6f finalSl=%.6f finalTp=%.6f lastPx=%.6f held=%dmin trailing=%s MFE=%.2fR MAE=%.2fR | %s%n",
                 pair, t.isLong ? "LONG" : "SHORT", exit, t.entry, t.initialSl, t.sl, t.tp, lastPx, heldMin,
-                m[0], m[1], t.ctx);
+                t.trailActive ? "was active" : "never activated", m[0], m[1], t.ctx);
         if (!LOG_TRADES_CSV || selfTestMode) return;
         try {
             File f = new File(TRADE_LOG_FILE);
@@ -1344,6 +1747,29 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 || p.optDouble("stop_loss_trigger", 0) > 0;
     }
 
+    // One API call -> all open positions by pair. Null if the call fails (caller must NOT treat that as "no positions").
+    private static Map<String, JSONObject> getOpenPositionsMap() {
+        try {
+            JSONObject body = new JSONObject();
+            body.put("timestamp", Instant.now().toEpochMilli());
+            body.put("page", "1");
+            body.put("size", "100");
+            body.put("margin_currency_short_name", new String[]{"INR", "USDT"});
+            String resp = authPost(BASE_URL + "/exchange/v1/derivatives/futures/positions", body.toString());
+            JSONArray arr = parsePositionsResponse(resp);
+            Map<String, JSONObject> m = new LinkedHashMap<>();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject p = arr.getJSONObject(i);
+                String pair = p.optString("pair", "");
+                if (!pair.isEmpty() && isActivePosition(p)) m.put(pair, p);
+            }
+            return m;
+        } catch (Exception e) {
+            System.err.println("getOpenPositionsMap: " + e.getMessage());
+            return null;
+        }
+    }
+
     // A positions response must be a JSON array, or a single position object. An error body is turned into an exception so the
     // caller sees an API FAILURE (null) instead of a bogus "no positions" (which would wipe state / confirm a liquidation).
     static JSONArray parsePositionsResponse(String resp) {
@@ -1356,11 +1782,625 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return o.has("pair") ? new JSONArray().put(o) : new JSONArray();
     }
 
+    private static Map<String, JSONObject> getOpenPositionsMapCached(long maxAgeMs) {
+        long now = System.currentTimeMillis();
+        if (maxAgeMs > 0 && posCache != null && now - posCacheAt <= maxAgeMs) return posCache;
+        Map<String, JSONObject> m = getOpenPositionsMap();
+        if (m != null) { posCache = m; posCacheAt = now; } else posCache = null;
+        return m;
+    }
+
+    private static void invalidatePositionsCache() { posCache = null; }
+
+    static double getLivePrice(String pair) {
+        long now = System.currentTimeMillis();
+        double[] c = priceCache.get(pair);
+        if (c != null && now - (long) c[1] <= PRICE_CACHE_MS) return c[0];
+        double p = getLastPrice(pair);
+        if (p > 0) priceCache.put(pair, new double[]{p, now});
+        return p;
+    }
+
+    // Fresh exchange numbers right before an order: null = entry allowed. An API failure blocks the entry (safe side).
+    private static String portfolioGateFresh() {
+        Map<String, PosRec> fresh = toRecs(getOpenPositionsMapCached(0));
+        if (fresh == null) return "positions API failed — cannot verify the portfolio limits";
+        int n = 0; double dep = 0;
+        for (PosRec r : fresh.values()) if (r.open()) { n++; dep += positionMargin(r.q, r.avg, r.lev); }
+        portfolioOpenCount = n; portfolioDeployedMarginUsdt = dep;
+        return portfolioEntryBlockedReason(System.currentTimeMillis(), n, dep, newPositionMarginUsdt());
+    }
+
+    private static void runTrailingPass() {
+        lastTrailPassMs = System.currentTimeMillis();
+        if (portfolioLiquidating()) { System.out.println("[TRAIL] portfolio liquidation in progress — trailing pass skipped"); return; }
+        Map<String, JSONObject> positions = getOpenPositionsMapCached(POSITIONS_CACHE_MS);
+        if (positions == null) {
+            System.err.println("[TRAIL] positions API failed — trailing pass skipped (no changes made)");
+            return;
+        }
+        for (Map.Entry<String, JSONObject> en : positions.entrySet()) {
+            try {
+                trailOne(en.getKey(), en.getValue());
+            } catch (Exception e) {
+                System.err.println("[TRAIL] " + en.getKey() + ": " + e.getMessage());
+            }
+        }
+    }
+
+    static JSONObject portfolioToJson(PortfolioState s) {
+        JSONObject j = new JSONObject();
+        j.put("cycleId", s.cycleId); j.put("cycleStartMs", s.cycleStartMs); j.put("peakNet", s.peakNet);
+        j.put("beActive", s.beActive); j.put("trailActive", s.trailActive); j.put("floorActive", s.floorActive);
+        j.put("floor", s.floor); j.put("floorSource", s.floorSource); j.put("realizedNet", s.realizedNet);
+        j.put("liquidating", s.liquidating); j.put("liquidationReason", s.liquidationReason);
+        j.put("liquidationStartMs", s.liquidationStartMs); j.put("liquidationRounds", s.liquidationRounds);
+        j.put("liquidationNet", s.liquidationNet);
+        j.put("reentryUntilMs", s.reentryUntilMs); j.put("riskPauseUntilMs", s.riskPauseUntilMs);
+        j.put("lastExitReason", s.lastExitReason); j.put("lastFinalPnl", s.lastFinalPnl); j.put("lastCycleEndMs", s.lastCycleEndMs);
+        return j;
+    }
+
+    static PortfolioState portfolioFromJson(JSONObject j) {
+        PortfolioState s = new PortfolioState();
+        s.cycleId = j.optLong("cycleId", 0); s.cycleStartMs = j.optLong("cycleStartMs", 0); s.peakNet = j.optDouble("peakNet", 0);
+        s.beActive = j.optBoolean("beActive", false); s.trailActive = j.optBoolean("trailActive", false);
+        s.floorActive = j.optBoolean("floorActive", false); s.floor = j.optDouble("floor", 0);
+        s.floorSource = j.optString("floorSource", ""); s.realizedNet = j.optDouble("realizedNet", 0);
+        s.liquidating = j.optBoolean("liquidating", false); s.liquidationReason = j.optString("liquidationReason", "");
+        s.liquidationStartMs = j.optLong("liquidationStartMs", 0); s.liquidationRounds = j.optInt("liquidationRounds", 0);
+        s.liquidationNet = j.optDouble("liquidationNet", 0);
+        s.reentryUntilMs = j.optLong("reentryUntilMs", 0); s.riskPauseUntilMs = j.optLong("riskPauseUntilMs", 0);
+        s.lastExitReason = j.optString("lastExitReason", ""); s.lastFinalPnl = j.optDouble("lastFinalPnl", 0);
+        s.lastCycleEndMs = j.optLong("lastCycleEndMs", 0);
+        return s;
+    }
+
+    // Atomic write (temp file + rename), same pattern as the trade state.
+    private static synchronized void savePortfolioState() {
+        try {
+            File target = new File(portfolioStateFile);
+            File tmp = new File(portfolioStateFile + ".tmp");
+            Files.write(tmp.toPath(), portfolioToJson(pState).toString(2).getBytes(StandardCharsets.UTF_8));
+            try {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception atomicNotSupported) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            System.err.println("savePortfolioState failed: " + e.getMessage());
+        }
+    }
+
+    static void loadPortfolioState() {
+        File f = new File(portfolioStateFile);
+        if (!f.exists()) { System.out.println("[PORTFOLIO] no saved portfolio state (" + portfolioStateFile + ") — starting fresh"); return; }
+        try {
+            pState = portfolioFromJson(new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8)));
+            System.out.printf("[PORTFOLIO] state restored: cycle #%d active=%s peak=%.4f USDT BE=%s trail=%s floor=%s liquidating=%s%n",
+                    pState.cycleId, pState.cycleStartMs > 0, pState.peakNet, pState.beActive, pState.trailActive,
+                    pState.floorActive ? String.format("%.4f", pState.floor) : "none", pState.liquidating);
+        } catch (Exception e) {
+            System.err.println("[PORTFOLIO] could not read " + portfolioStateFile + " (" + e.getMessage() + ") — backing it up, starting fresh");
+            try { Files.move(f.toPath(), new File(portfolioStateFile + ".corrupt").toPath(), StandardCopyOption.REPLACE_EXISTING); }
+            catch (Exception ignored) {}
+            pState = new PortfolioState();
+        }
+    }
+
+    // basis in USDT
+    static double portfolioBasisUsdt(double lockedMarginUsdt) {
+        return lockedMarginUsdt;
+    }
+
+    // Net PnL of one position given a price (fees estimated on both sides; funding = net funding PAID, positive = cost)
+    static PortfolioMetrics computeMetrics(List<PosView> views, double realizedCycle, PortfolioParams p) {
+        PortfolioMetrics m = new PortfolioMetrics();
+        for (PosView v : views) {
+            m.n++;
+            m.gross     += positionPnl(v.q, v.avg, v.px);
+            m.margin    += positionMargin(v.q, v.avg, v.lev);
+            m.entryFees += Math.abs(v.q) * v.avg * p.feeFactor();
+            m.exitFees  += Math.abs(v.q) * v.px  * p.feeFactor();
+            m.funding   += v.funding;
+        }
+        m.realized = realizedCycle;
+        m.net = m.gross - m.entryFees - m.exitFees - m.funding + m.realized;
+        applyThresholds(m, p);
+        return m;
+    }
+
+    // basis + every threshold in USDT (all percentages are % of the basis)
+    static void applyThresholds(PortfolioMetrics m, PortfolioParams p) {
+        m.basis = portfolioBasisUsdt(m.margin);
+        m.targetAmt  = m.basis * p.targetPct / 100.0;
+        m.beTrigAmt  = m.basis * p.beTrigPct / 100.0;
+        m.beLockAmt  = p.beEnabled ? m.basis * p.beLockPct / 100.0 : 0.0;
+        m.trActAmt   = m.basis * p.trActPct / 100.0;
+        m.maxLossAmt = m.basis * p.maxLossPct / 100.0;
+    }
+
+    // Updates peak / breakeven / trailing floor (monotonic) and decides whether the whole portfolio must be closed.
+    // Priority: HARD TP  >  RISK LIMIT  >  protected floor (trailing / breakeven).
+    static PortfolioDecision decidePortfolio(PortfolioState st, PortfolioMetrics m, PortfolioParams p) {
+        PortfolioDecision d = new PortfolioDecision();
+        if (!(m.basis > 0)) return d;
+        final double eps = 1e-9;
+        if (m.net > st.peakNet + eps) { st.peakNet = m.net; d.stateChanged = true; }
+
+        if (p.targetEnabled && m.net >= m.targetAmt - eps) {
+            d.exitReason = EXIT_HARD_TP;
+            d.detail = String.format("net %.4f >= target %.4f USDT (%.2f%%)", m.net, m.targetAmt, p.targetPct);
+            return d;
+        }
+        if (p.maxLossEnabled && m.net <= -m.maxLossAmt + eps) {
+            d.exitReason = EXIT_RISK_LIMIT;
+            d.detail = String.format("net %.4f <= -%.4f USDT (-%.2f%%)", m.net, m.maxLossAmt, p.maxLossPct);
+            return d;
+        }
+        if (p.beEnabled && !st.beActive && st.peakNet >= m.beTrigAmt - eps) {
+            st.beActive = true; d.stateChanged = true;
+            d.events.add(String.format("[PORTFOLIO-BE] breakeven protection ACTIVATED at net %.4f USDT (trigger %.4f)", m.net, m.beTrigAmt));
+        }
+        if (p.trEnabled && !st.trailActive && st.peakNet >= m.trActAmt - eps) {
+            st.trailActive = true; d.stateChanged = true;
+            d.events.add(String.format("[PORTFOLIO-TRAIL] trailing profit lock ACTIVATED at net %.4f USDT (activation %.4f)", m.net, m.trActAmt));
+        }
+        // ProtectedProfit = max(BreakevenLockAmount, Peak - AllowedGiveback)
+        double cand = Double.NEGATIVE_INFINITY;
+        String src = "";
+        if (st.beActive) { cand = m.beLockAmt; src = EXIT_BREAKEVEN; }
+        if (st.trailActive) {
+            double tf = Math.max(m.beLockAmt, st.peakNet - st.peakNet * p.trGivebackPct / 100.0);
+            if (tf > cand + eps || cand == Double.NEGATIVE_INFINITY) { cand = tf; src = tf > m.beLockAmt + eps ? EXIT_TRAILING : EXIT_BREAKEVEN; }
+        }
+        if (cand > Double.NEGATIVE_INFINITY && (!st.floorActive || cand > st.floor + eps)) {
+            double old = st.floor; boolean had = st.floorActive;
+            st.floor = cand; st.floorActive = true; st.floorSource = src; d.stateChanged = true;
+            d.events.add(String.format("%s protected profit floor %s -> %.4f USDT (peak %.4f)", EXIT_TRAILING.equals(src) ? "[PORTFOLIO-TRAIL]" : "[PORTFOLIO-BE]",
+                    had ? String.format("%.4f", old) : "none", st.floor, st.peakNet));
+        }
+        if (st.floorActive && m.net <= st.floor + eps) {
+            d.exitReason = EXIT_TRAILING.equals(st.floorSource) ? EXIT_TRAILING : EXIT_BREAKEVEN;
+            d.detail = String.format("net %.4f <= protected floor %.4f USDT (peak %.4f)", m.net, st.floor, st.peakNet);
+        }
+        return d;
+    }
+
+    // estimated realized PnL of a fully closed position, net of both fees (USDT)
+    static double estimateRealizedNet(boolean isLong, double qtyAbs, double entry, double exit, PortfolioParams p) {
+        double gross = (exit - entry) * (isLong ? qtyAbs : -qtyAbs);
+        return gross - qtyAbs * (entry + exit) * p.feeFactor();
+    }
+
+    static double inr(double usdt) { return usdt * USDT_INR_RATE; }
+
+    private static void persistState(PortfolioOps ops) { if (ops.persist()) savePortfolioState(); }
+
+    // Why a NEW entry is not allowed right now (null = allowed). newMarginUsdt = margin the new position would lock.
+    static String portfolioEntryBlockedReason(long now, int openCount, double deployedMarginUsdt, double newMarginUsdt) {
+        PortfolioState st = pState;
+        if (st.liquidating) return "portfolio liquidation in progress (" + st.liquidationReason + ")";
+        if (now < st.riskPauseUntilMs) return "portfolio risk pause for another " + ((st.riskPauseUntilMs - now) / 60_000L) + " min";
+        if (now < st.reentryUntilMs) return "portfolio re-entry cooldown for another " + ((st.reentryUntilMs - now) / 1000L) + "s";
+        if (PORTFOLIO_MAX_OPEN_POSITIONS > 0 && openCount >= PORTFOLIO_MAX_OPEN_POSITIONS)
+            return "PORTFOLIO_MAX_OPEN_POSITIONS (" + PORTFOLIO_MAX_OPEN_POSITIONS + ") reached";
+        return null;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // One portfolio pass (single-threaded; re-entrancy guarded)
+    // ---------------------------------------------------------------------------------------------
+    static void portfolioPass(PortfolioOps ops) {
+        if (portfolioBusy) return;
+        portfolioBusy = true;
+        try {
+            portfolioPassInner(ops);
+        } catch (Exception e) {
+            System.err.println("[PORTFOLIO] pass error: " + e.getMessage());
+        } finally {
+            portfolioBusy = false;
+        }
+    }
+
+    private static void portfolioPassInner(PortfolioOps ops) {
+        PortfolioState st = pState;
+        long now = ops.now();
+        Map<String, PosRec> all = ops.fetchOpen();
+        if (all == null) {
+            System.err.println("[PORTFOLIO] positions API failed — no portfolio decision this pass" + (st.liquidating ? " (liquidation continues on the next pass)" : ""));
+            return;
+        }
+        List<PosRec> open = new ArrayList<>();
+        Set<String> openPairs = new HashSet<>();
+        for (PosRec r : all.values()) if (r.open()) { open.add(r); openPairs.add(r.pair); }
+        ops.closedAccounting(openPairs);          // positions that closed on their own -> realized PnL is booked into the cycle
+
+        double dep = 0;
+        for (PosRec r : open) dep += positionMargin(r.q, r.avg, r.lev);
+        portfolioOpenCount = open.size();
+        portfolioDeployedMarginUsdt = dep;
+        portfolioSnapshotMs = now;
+
+        if (open.isEmpty()) {
+            if (st.liquidating) finalizeLiquidation(ops, now);
+            else if (st.cycleStartMs > 0) endCycleNaturally(ops, now);
+            return;
+        }
+        if (st.cycleStartMs == 0) {
+            st.cycleId++; st.cycleStartMs = now; st.peakNet = 0;
+            System.out.println("[PORTFOLIO-RESET] new portfolio cycle #" + st.cycleId + " started with " + open.size() + " position(s)");
+            persistState(ops);
+        }
+        if (st.liquidating) { liquidationStep(ops, open, now); return; }
+
+        // ---- net PnL: every price/position value must be known, otherwise NO decision (never a fake zero) ----
+        List<PosView> views = new ArrayList<>();
+        String why = null;
+        for (PosRec r : open) {
+            double px = ops.price(r.pair);
+            if (!(px > 0)) { why = "no price for " + r.pair; break; }
+            if (!(r.avg > 0)) { why = "no average entry for " + r.pair; break; }
+            if (!(r.lev > 0)) { why = "no leverage for " + r.pair; break; }
+            PosView v = new PosView();
+            v.pair = r.pair; v.q = r.q; v.avg = r.avg; v.px = px; v.lev = r.lev; v.funding = 0;
+            views.add(v);
+        }
+        if (why != null) {
+            if (now - portfolioIncompleteLogMs >= 30_000L) { System.err.println("[PORTFOLIO] incomplete data (" + why + ") — exit decision skipped this pass"); portfolioIncompleteLogMs = now; }
+            return;
+        }
+        PortfolioMetrics m = computeMetrics(views, st.realizedNet, PARAMS);
+        PortfolioDecision d = decidePortfolio(st, m, PARAMS);
+        for (String ev : d.events) System.out.println(ev);
+        if (now - portfolioLastLogMs >= PORTFOLIO_STATUS_LOG_MS || d.exitReason != null) {
+            System.out.printf("  [PORTFOLIO] cycle #%d | %d position(s) | basis=LOCKED_MARGIN %.2f USDT (INR %.0f) | lockedMargin=%.2f USDT (INR %.0f)%n",
+                    st.cycleId, m.n, m.basis, inr(m.basis), m.margin, inr(m.margin));
+            System.out.printf("  [PORTFOLIO] grossPnL=%.4f | fees(entry %.4f + exit %.4f) | funding=%.4f%s | realized(est)=%.4f | NET=%.4f USDT (INR %.2f) = %.2f%% of basis%n",
+                    m.gross, m.entryFees, m.exitFees, m.funding, " (not provided by the positions API -> excluded)", m.realized, m.net, inr(m.net), m.net / m.basis * 100.0);
+            System.out.printf("  [PORTFOLIO-TARGET] target=%.2f%% = %.4f USDT (INR %.2f) | peak=%.4f | BE=%s | trailing=%s | protectedFloor=%s%n",
+                    PARAMS.targetPct, m.targetAmt, inr(m.targetAmt), st.peakNet, st.beActive ? "ACTIVE" : "waiting", st.trailActive ? "ACTIVE" : "waiting",
+                    st.floorActive ? String.format("%.4f USDT (%s)", st.floor, st.floorSource) : "none");
+            portfolioLastLogMs = now;
+        }
+        if (d.stateChanged) persistState(ops);
+        if (d.exitReason == null) return;
+
+        // ---- exit condition hit: start the liquidation (state is persisted BEFORE any close request is sent) ----
+        st.liquidating = true; st.liquidationReason = d.exitReason; st.liquidationStartMs = now;
+        st.liquidationRounds = 0; st.liquidationNet = m.net;
+        closeRequestedAt.clear(); closeAttempts.clear();
+        persistState(ops);
+        String tag = EXIT_HARD_TP.equals(d.exitReason) ? "[PORTFOLIO-TARGET]" : EXIT_TRAILING.equals(d.exitReason) ? "[PORTFOLIO-TRAIL]"
+                : EXIT_BREAKEVEN.equals(d.exitReason) ? "[PORTFOLIO-BE]" : "[PORTFOLIO]";
+        System.out.printf("%s %s — %s | closing ALL %d position(s), new entries stopped%n", tag, d.exitReason, d.detail, open.size());
+        System.out.printf("[PORTFOLIO-LIQUIDATION] started: reason=%s net=%.4f USDT (INR %.2f) peak=%.4f%n", d.exitReason, m.net, inr(m.net), st.peakNet);
+        liquidationStep(ops, open, now);
+    }
+
+    // Sends close requests (at most one per pair per PORTFOLIO_CLOSE_RETRY_INTERVAL_MS), verifies against the exchange,
+    // and finalizes only when the exchange confirms that NO position is left. Retried on every pass until then.
+    private static void liquidationStep(PortfolioOps ops, List<PosRec> open, long now) {
+        PortfolioState st = pState;
+        st.liquidationRounds++;
+        int sent = 0, failed = 0, waiting = 0;
+        for (PosRec r : open) {
+            long last = closeRequestedAt.getOrDefault(r.pair, 0L);
+            if (last > 0 && now - last < PORTFOLIO_CLOSE_RETRY_INTERVAL_MS) { waiting++; continue; }     // no duplicate close request
+            closeRequestedAt.put(r.pair, now);
+            int attempt = closeAttempts.merge(r.pair, 1, Integer::sum);
+            boolean ok = r.id != null && !r.id.isEmpty() && ops.close(r, st.liquidationReason);
+            if (ok) { sent++; portfolioClosedPairs.put(r.pair, st.liquidationReason); }
+            else {
+                failed++;
+                System.err.println("[PORTFOLIO-LIQUIDATION] close request FAILED for " + r.pair + " (attempt " + attempt + ") — will retry");
+            }
+        }
+        System.out.printf("[PORTFOLIO-LIQUIDATION] round %d: requested=%d failed=%d pendingVerification=%d of %d open%n", st.liquidationRounds, sent, failed, waiting, open.size());
+        ops.sleep(PORTFOLIO_CLOSE_VERIFY_DELAY_MS);
+        Map<String, PosRec> after = ops.fetchOpenFresh();
+        if (after == null) {
+            System.err.println("[PORTFOLIO-LIQUIDATION] cannot verify (positions API failed) — liquidation stays active, retry next pass");
+            persistState(ops);
+            return;
+        }
+        List<String> left = new ArrayList<>();
+        for (PosRec r : after.values()) if (r.open()) left.add(r.pair);
+        if (left.isEmpty()) { finalizeLiquidation(ops, ops.now()); return; }
+        System.out.println("[PORTFOLIO-LIQUIDATION] still open on the exchange: " + left + " — retrying");
+        persistState(ops);
+    }
+
+    private static void finalizeLiquidation(PortfolioOps ops, long now) {
+        PortfolioState st = pState;
+        ops.closedAccounting(new HashSet<String>());      // logs the closed trades (labelled with the portfolio exit reason)
+        double fin = st.liquidationNet;
+        System.out.printf("[PORTFOLIO-LIQUIDATION] ALL positions confirmed closed after %d round(s). Reason=%s%n", st.liquidationRounds, st.liquidationReason);
+        System.out.printf("[PORTFOLIO-RESET] cycle #%d final realized portfolio PnL ≈ %.4f USDT (INR %.2f) [estimate from the last marks + fees; actual fills may differ] | peak was %.4f%n",
+                st.cycleId, fin, inr(fin), st.peakNet);
+        st.lastExitReason = st.liquidationReason; st.lastFinalPnl = fin; st.lastCycleEndMs = now;
+        if (EXIT_RISK_LIMIT.equals(st.liquidationReason)) {
+            st.riskPauseUntilMs = now + PORTFOLIO_RISK_PAUSE_MS;
+            System.out.println("[PORTFOLIO-RESET] max-loss reached — new entries paused for " + (PORTFOLIO_RISK_PAUSE_MS / 60_000L) + " min");
+        }
+        resetCycle(st);
+        st.reentryUntilMs = now + PORTFOLIO_REENTRY_PAUSE_MS;
+        closeRequestedAt.clear(); closeAttempts.clear(); portfolioClosedPairs.clear();
+        System.out.println("[PORTFOLIO-RESET] peak / breakeven / trailing / cycle state reset; fresh cycle starts with the next position (re-entry cooldown " + (PORTFOLIO_REENTRY_PAUSE_MS / 1000L) + "s)");
+        persistState(ops);
+    }
+
+    private static void endCycleNaturally(PortfolioOps ops, long now) {
+        PortfolioState st = pState;
+        System.out.printf("[PORTFOLIO-RESET] cycle #%d ended: every position closed on its own (SL/TP/trailing). Realized(est)=%.4f USDT (INR %.2f), peak was %.4f%n",
+                st.cycleId, st.realizedNet, inr(st.realizedNet), st.peakNet);
+        st.lastExitReason = "ALL_CLOSED_INDIVIDUALLY"; st.lastFinalPnl = st.realizedNet; st.lastCycleEndMs = now;
+        resetCycle(st);
+        persistState(ops);
+    }
+
+    private static void resetCycle(PortfolioState st) {
+        st.cycleStartMs = 0; st.peakNet = 0; st.beActive = false; st.trailActive = false; st.floorActive = false;
+        st.floor = 0; st.floorSource = ""; st.realizedNet = 0;
+        st.liquidating = false; st.liquidationReason = ""; st.liquidationRounds = 0; st.liquidationStartMs = 0; st.liquidationNet = 0;
+    }
+
+    // Realized PnL of a position that closed on its own (SL / TP / trailing) is booked into the running cycle.
+    static void portfolioAddRealized(double pnlUsdt) {
+        if (pState.cycleStartMs == 0) pState.cycleStartMs = System.currentTimeMillis();
+        pState.realizedNet += pnlUsdt;
+    }
+
+    private static void portfolioRecordIndividualClose(String pair, TradeInfo t, double lastPx) {
+        if (!PARAMS.anyEnabled()) return;
+        if (t.qty <= 0) { System.err.println("[PORTFOLIO] realized PnL of " + pair + " not booked: quantity unknown (older saved state) — net may be slightly off this cycle"); return; }
+        String ex = classifyExit(t, lastPx);
+        double exitPx = ex.startsWith("TP") ? t.tp : ex.startsWith("SL") ? t.sl : lastPx;
+        if (!(exitPx > 0)) { System.err.println("[PORTFOLIO] realized PnL of " + pair + " not booked: exit price unknown"); return; }
+        double pnl = estimateRealizedNet(t.isLong, t.qty, t.entry, exitPx, PARAMS);
+        portfolioAddRealized(pnl);
+        System.out.printf("  [PORTFOLIO] %s closed on its own (%s) — realized(est) %.4f USDT booked into cycle #%d (cycle realized now %.4f)%n", pair, ex, pnl, pState.cycleId, pState.realizedNet);
+        if (!selfTestMode) savePortfolioState();
+    }
+
+    // =========================================================================
+    // LIVE / PAPER adapters
+    // =========================================================================
+    private static Map<String, PosRec> toRecs(Map<String, JSONObject> m) {
+        if (m == null) return null;
+        Map<String, PosRec> out = new LinkedHashMap<>();
+        for (Map.Entry<String, JSONObject> en : m.entrySet()) {
+            JSONObject p = en.getValue();
+            PosRec r = new PosRec();
+            r.pair = en.getKey();
+            r.id = p.optString("id", "");
+            r.q = p.optDouble("active_pos", 0);
+            r.avg = p.optDouble("avg_price", 0);
+            double lev = p.optDouble("leverage", 0);
+            r.lev = lev > 0 ? lev : LEVERAGE;        // the exchange value when present; the bot's configured leverage otherwise
+            out.put(r.pair, r);
+        }
+        return out;
+    }
+
+    // Entry point from runCycle and from inside the scan loop (rate limited; fastest of the two intervals wins)
+    private static void runPortfolioProfitCheck() {
+        if (!PARAMS.anyEnabled()) return;
+        long now = System.currentTimeMillis();
+        long gap = PARAMS.trEnabled ? Math.min(PORTFOLIO_CHECK_INTERVAL_MS, PORTFOLIO_TRAILING_CHECK_INTERVAL_MS) : PORTFOLIO_CHECK_INTERVAL_MS;
+        if (now - lastPortfolioCheckMs < gap) return;
+        lastPortfolioCheckMs = now;
+        portfolioPass(currentOps());
+    }
+
+    private static boolean portfolioLiquidating() { return PARAMS.anyEnabled() && pState.liquidating; }
+
+    // Keeps retrying a running liquidation until the exchange confirms everything is closed (bounded per call; the main loop calls again).
+    private static void drainLiquidation(PortfolioOps ops) {
+        long until = System.currentTimeMillis() + PORTFOLIO_LIQUIDATION_LOOP_MAX_MS;
+        while (pState.liquidating && System.currentTimeMillis() < until) {
+            ops.sleep(Math.max(1000L, PORTFOLIO_CLOSE_RETRY_INTERVAL_MS));
+            portfolioPass(ops);
+        }
+    }
+
+    // Capital-based sanity warnings for the configured numbers
+    static void validatePortfolioConfig() {
+        if (PORTFOLIO_BREAKEVEN_ENABLED && PORTFOLIO_BREAKEVEN_LOCK_PERCENT >= PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT)
+            System.err.println("WARNING: PORTFOLIO_BREAKEVEN_LOCK_PERCENT should be below PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT");
+        if (PORTFOLIO_PROFIT_TARGET_ENABLED && PORTFOLIO_TRAILING_ENABLED && PORTFOLIO_TRAILING_ACTIVATION_PERCENT >= PORTFOLIO_PROFIT_TARGET_PERCENT)
+            System.err.println("WARNING: PORTFOLIO_TRAILING_ACTIVATION_PERCENT should be below PORTFOLIO_PROFIT_TARGET_PERCENT (the hard target would always fire first)");
+        if (PORTFOLIO_BREAKEVEN_ENABLED && PORTFOLIO_TRAILING_ENABLED && PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT > PORTFOLIO_TRAILING_ACTIVATION_PERCENT)
+            System.err.println("WARNING: PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT is above PORTFOLIO_TRAILING_ACTIVATION_PERCENT");
+        double perMarginInr = FIXED_MARGIN / LEVERAGE;
+        System.out.printf("[PORTFOLIO] basis = CURRENT LOCKED MARGIN (live from exchange) | one position locks ~INR %.0f margin | max %d positions%n",
+                perMarginInr, PORTFOLIO_MAX_OPEN_POSITIONS);
+        System.out.printf("[PORTFOLIO] target %.2f%% | BE trigger %.2f%% lock %.2f%% | trail activation %.2f%% giveback %.0f%% of peak | max loss %.2f%%  (all %% of locked margin)%n",
+                PORTFOLIO_PROFIT_TARGET_PERCENT, PORTFOLIO_BREAKEVEN_TRIGGER_PERCENT, PORTFOLIO_BREAKEVEN_LOCK_PERCENT, PORTFOLIO_TRAILING_ACTIVATION_PERCENT,
+                PORTFOLIO_TRAILING_GIVEBACK_PERCENT, PORTFOLIO_MAX_LOSS_PERCENT);
+    }
+
+    private static void trailOne(String pair, JSONObject pos) {
+        double signedQty = pos.optDouble("active_pos", 0);
+        double avg = pos.optDouble("avg_price", 0);
+        if (Math.abs(signedQty) <= 0 || avg <= 0) return;           // closed / not filled yet -> nothing to trail
+        double px = getLivePrice(pair);
+        if (px <= 0) return;                                        // no price -> no decision
+        double tick = getTickSize(pair);
+        double exSl = pos.optDouble("stop_loss_trigger", 0);
+        double exTp = pos.optDouble("take_profit_trigger", 0);
+        long now = System.currentTimeMillis();
+        boolean dirty = false;
+
+        // ---- 1. state: reuse the persisted one, or (re)build it from the exchange ----
+        TradeInfo t = tradeState.get(pair);
+        if (t != null && t.entry > 0 && Math.abs(avg - t.entry) / t.entry * 100.0 > TRAIL_ENTRY_MISMATCH_PCT) {
+            System.out.printf("  [TRAIL] %s saved entry %.6f differs from exchange avg %.6f — treating as a NEW position, state rebuilt%n", pair, t.entry, avg);
+            t = null;
+        }
+        if (t == null) {
+            t = new TradeInfo();
+            t.isLong = signedQty >= 0;
+            t.entry = avg; t.sl = exSl; t.tp = exTp; t.initialSl = exSl;
+            t.risk = exSl > 0 ? Math.abs(avg - exSl) : 0;
+            t.maxPrice = Math.max(avg, px); t.minPrice = Math.min(avg, px);
+            t.openedMs = now; t.ctx = "recovered-from-exchange";
+            tradeState.put(pair, t);
+            dirty = true;
+        } else if (priceDiffers(avg, t.entry, tick)) {
+            System.out.printf("  [TRAIL] %s average entry changed %.6f -> %.6f (extra/partial fill) — entry updated%n", pair, t.entry, avg);
+            t.entry = avg;
+            dirty = true;
+        }
+
+        if (Math.abs(t.qty - Math.abs(signedQty)) > 1e-12) { t.qty = Math.abs(signedQty); dirty = true; }   // quantity for the portfolio realized-PnL estimate
+
+        // ---- 2. highest / lowest price since entry ----
+        if (px > t.maxPrice) { t.maxPrice = px; dirty = true; }
+        if (px < t.minPrice) { t.minPrice = px; dirty = true; }
+
+        if (!TRAILING_ENABLED && !BREAKEVEN_ENABLED) { if (dirty) saveTradeState(); return; }
+
+        // ---- 3. exchange must hold BOTH levels (the safety sweep restores missing ones) ----
+        if (exSl <= 0 || exTp <= 0) {
+            if (now - t.lastStatusLogMs >= TRAIL_STATUS_LOG_MS) {
+                System.out.println("  [TRAIL] " + pair + " SL or TP missing on exchange (SL=" + exSl + " TP=" + exTp + ") — trailing paused, safety sweep will restore");
+                t.lastStatusLogMs = now;
+            }
+            if (dirty) saveTradeState();
+            return;
+        }
+
+        // ---- 4. manual change on the exchange -> adopt it, the NEW gap is maintained from now on ----
+        if (t.sl <= 0 || t.tp <= 0 || priceDiffers(exSl, t.sl, tick) || priceDiffers(exTp, t.tp, tick)) {
+            if (t.sl > 0 && t.tp > 0) {
+                System.out.printf("  [TRAIL] %s SL/TP changed on the exchange (manual?): SL %.6f -> %.6f | TP %.6f -> %.6f | new gap=%.6f — adopted%n",
+                        pair, t.sl, exSl, t.tp, exTp, Math.abs(exTp - exSl));
+            }
+            t.sl = exSl; t.tp = exTp;
+            dirty = true;
+        }
+
+        // ---- 4b. break-even + profit lock: SL only (TP unchanged), one-time, never backwards ----
+        if (BREAKEVEN_ENABLED && !t.beDone) {
+            double beExtreme = t.isLong ? t.maxPrice : t.minPrice;
+            BeStep b = computeBreakeven(t.isLong, t.entry, t.sl, beExtreme, tick);
+            if (b.reached && !b.move) {
+                t.beDone = true; dirty = true;       // SL is already better than the lock level (e.g. trailed) -> nothing to do
+                System.out.printf("  [BREAKEVEN] %s %s trigger reached but SL=%.6f is already at/beyond lock level %.6f — no change%n",
+                        pair, t.isLong ? "LONG" : "SHORT", t.sl, b.lockSl);
+            } else if (b.reached && b.move && now >= t.nextTrailTryMs) {
+                boolean beSane = t.isLong ? b.newSl < px : b.newSl > px;    // stop must be on the correct side of the market
+                String beId = pos.optString("id", null);
+                if (!beSane) {
+                    if (now - t.lastStatusLogMs >= TRAIL_STATUS_LOG_MS) {
+                        System.out.printf("  [BREAKEVEN] %s lock SL=%.6f not valid against price %.6f yet — will retry%n", pair, b.newSl, px);
+                        t.lastStatusLogMs = now;
+                    }
+                } else if (beId == null || beId.isEmpty()) {
+                    System.out.println("  [BREAKEVEN] " + pair + " position id missing — cannot update SL");
+                } else {
+                    double oldSl = t.sl;
+                    boolean beOk = replaceTpSl(beId, pair, t.tp, b.newSl, tick, t.tp, t.sl);
+                    if (beOk) {
+                        t.sl = b.newSl; t.beDone = true; t.nextTrailTryMs = 0; dirty = true;
+                        System.out.printf("  [BREAKEVEN-UPDATE] %s %s entry=%.6f price=%.6f best=%.6f | SL %.6f -> %.6f (lock %.2f%%) | TP %.6f unchanged%n",
+                                pair, t.isLong ? "LONG" : "SHORT", t.entry, px, beExtreme, oldSl, t.sl, PROFIT_LOCK_PERCENT, t.tp);
+                        saveTradeState();
+                        return;                      // normal trailing continues from the next pass
+                    } else {
+                        t.nextTrailTryMs = now + TRAIL_RETRY_BACKOFF_MS;
+                        System.out.printf("  [BREAKEVEN] %s SL update FAILED — keeping SL=%.6f TP=%.6f, retry in %ds%n", pair, t.sl, t.tp, TRAIL_RETRY_BACKOFF_MS / 1000);
+                    }
+                }
+            }
+        }
+        if (!TRAILING_ENABLED) { if (dirty) saveTradeState(); return; }
+
+        // ---- 5. trailing decision ----
+        double extreme = t.isLong ? t.maxPrice : t.minPrice;
+        TrailStep r = computeTrail(t.isLong, t.entry, t.sl, t.tp, extreme, t.trailActive, t.trailRef, tick);
+        if (r.justActivated) {
+            t.trailActive = true;
+            t.trailRef = r.activationRef;
+            dirty = true;
+            System.out.printf("  [TRAIL] %s %s TRAILING ACTIVATED | entry=%.6f price=%.6f best=%.6f SL=%.6f TP=%.6f%n",
+                    pair, t.isLong ? "LONG" : "SHORT", t.entry, px, extreme, t.sl, t.tp);
+        }
+
+        if (now - t.lastStatusLogMs >= TRAIL_STATUS_LOG_MS) {
+            System.out.printf("  [TRAIL] %s %s entry=%.6f price=%.6f best=%.6f SL=%.6f TP=%.6f gap=%.6f trailing=%s | %s%n",
+                    pair, t.isLong ? "LONG" : "SHORT", t.entry, px, extreme, t.sl, t.tp, Math.abs(t.tp - t.sl),
+                    t.trailActive ? "ACTIVE" : "waiting", r.reason);
+            t.lastStatusLogMs = now;
+        }
+
+        if (!r.move) { if (dirty) saveTradeState(); return; }
+        if (now < t.nextTrailTryMs) { if (dirty) saveTradeState(); return; }          // backing off after a failed update
+
+        // never place a stop on the wrong side of the market (would trigger instantly / be rejected)
+        boolean sane = t.isLong ? (r.newSl < px && r.newTp > px) : (r.newSl > px && r.newTp < px);
+        if (!sane) {
+            System.out.printf("  [TRAIL] %s update skipped: new SL=%.6f / TP=%.6f not valid against price %.6f%n", pair, r.newSl, r.newTp, px);
+            if (dirty) saveTradeState();
+            return;
+        }
+
+        String posId = pos.optString("id", null);
+        if (posId == null || posId.isEmpty()) {
+            System.out.println("  [TRAIL] " + pair + " position id missing — cannot update TP/SL");
+            if (dirty) saveTradeState();
+            return;
+        }
+
+        // ---- 6. replace SL+TP on the exchange (verified by reading the position back) ----
+        double oldSl = t.sl, oldTp = t.tp;
+        boolean ok = replaceTpSl(posId, pair, r.newTp, r.newSl, tick, oldTp, oldSl);
+        if (ok) {
+            t.sl = r.newSl; t.tp = r.newTp;
+            t.trailRef = r.newRef;
+            t.lastTrailMs = now;
+            t.nextTrailTryMs = 0;
+            System.out.printf("  [TRAIL-UPDATE] %s %s entry=%.6f price=%.6f best=%.6f | SL %.6f -> %.6f | TP %.6f -> %.6f | shift=%.6f gap=%.6f (unchanged)%n",
+                    pair, t.isLong ? "LONG" : "SHORT", t.entry, px, extreme, oldSl, t.sl, oldTp, t.tp, r.shift, Math.abs(t.tp - t.sl));
+        } else {
+            t.nextTrailTryMs = now + TRAIL_RETRY_BACKOFF_MS;
+            System.out.printf("  [TRAIL] %s update FAILED — keeping SL=%.6f TP=%.6f, retry in %ds%n", pair, t.sl, t.tp, TRAIL_RETRY_BACKOFF_MS / 1000);
+        }
+        saveTradeState();
+    }
+
+    // Sets BOTH levels with one create_tpsl call and confirms by reading the position back. Never cancels first,
+    // so the position is protected the whole time. If the position vanished meanwhile, returns false and does nothing.
+    private static boolean replaceTpSl(String posId, String pair, double tp, double sl, double tick, double oldTp, double oldSl) {
+        for (int attempt = 1; attempt <= TRAIL_UPDATE_MAX_RETRIES; attempt++) {
+            setTpSl(posId, tp, sl, pair);
+            sleepMs(TRAIL_VERIFY_DELAY_MS);
+            try {
+                JSONObject p = findPosition(pair);
+                if (p == null || Math.abs(p.optDouble("active_pos", 0)) <= 0) {
+                    System.out.println("  [TRAIL] " + pair + " position is closed — TP/SL update abandoned");
+                    return false;
+                }
+                double nowSl = p.optDouble("stop_loss_trigger", 0), nowTp = p.optDouble("take_profit_trigger", 0);
+                if (!priceDiffers(nowSl, sl, tick) && !priceDiffers(nowTp, tp, tick)) return true;
+                System.out.printf("  [TRAIL] %s update not visible yet (attempt %d/%d): exchange SL=%.6f TP=%.6f, wanted SL=%.6f TP=%.6f%n",
+                        pair, attempt, TRAIL_UPDATE_MAX_RETRIES, nowSl, nowTp, sl, tp);
+            } catch (Exception e) {
+                System.err.println("  [TRAIL] verify " + pair + " attempt " + attempt + ": " + e.getMessage());
+            }
+        }
+        System.out.println("  [TRAIL] " + pair + " could not confirm the new TP/SL — restoring the previous levels");
+        setTpSl(posId, oldTp, oldSl, pair);
+        return false;
+    }
+
     // =========================================================================
     // Reliability-only safety sweep: restores MISSING TP/SL only, never modifies one that is set.
-    // (Uses the SL / TP saved at the entry; without saved state: SL at MOMO_MAX_SL_PERCENT, TP 1:2.)
+    // (Uses the trailed levels from the persisted state, so a restored SL/TP is never worse than the trailed one.)
     // =========================================================================
     private static void ensureTpSlForOpenPositions() {
+        if (portfolioLiquidating()) return;     // positions are being closed: no TP/SL restoration meanwhile
         try {
             Set<String> stillOpen = getActivePositions();
             if (stillOpen == null) return;
@@ -1382,13 +2422,13 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 if (trade != null && trade.sl > 0 && trade.tp > 0) {
                     sl = trade.sl; tp = trade.tp;
                 } else {
-                    SlTp fb = computeFallbackSlTp(isLong, avgPrice, tick);
+                    SlTp fb = computeFixedSlTp(isLong, avgPrice, tick);
                     if (!fb.ok) {
-                        System.out.println("  [SWEEP] " + pair + " — cannot compute fallback SL/TP: " + fb.reason);
+                        System.out.println("  [SWEEP] " + pair + " — cannot compute fixed SL/TP: " + fb.reason);
                         continue;
                     }
                     sl = fb.sl; tp = fb.tp;
-                    System.out.println("  [SWEEP] " + pair + " — no recorded trade state; using SL " + MOMO_MAX_SL_PERCENT + "% / TP 1:" + MOMO_RISK_REWARD + " from average entry");
+                    System.out.println("  [SWEEP] " + pair + " — no recorded trade state; using fixed % from average entry");
                 }
                 if (slTrig > 0) sl = slTrig;
                 if (tpTrig > 0) tp = tpTrig;
@@ -1460,13 +2500,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         double[] changes = new double[MOMO_TF_MS.length];   // rolling % change per timeframe
         String tfsHit = "";            // timeframes whose change passed the threshold in the trade direction
         double brkLevel;               // trigger candle HIGH (LONG) / LOW (SHORT)
-        double swing, sl;              // confirmed 5M swing and the structure SL
         long candleOpen;               // start of the 5M trigger candle = signal id (one entry per trigger candle)
         String trigReason = "";
     }
 
     static final Map<String, double[]> MOMO_SCAN = new ConcurrentHashMap<>();     // symbol -> {change 15M, 1H, 4H, 24H, time ms}
-    static final Map<String, double[]> MOMO_PENDING_SL = new ConcurrentHashMap<>(); // symbol -> {SL price, dir, time ms}
 
     // Rolling % change: `price` vs the close of the last 5M candle that had closed `tfMs` ago. NaN = not enough / stale data.
     static double rollingChange(Series5 s, double price, long nowMs, long tfMs) {
@@ -1544,18 +2582,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return why.length() == 0 ? "scanner: no timeframe beyond its threshold" : "scanner: outside the top " + top + ":" + why;
     }
 
-    // Most recent CONFIRMED 5M swing low (dir > 0) / swing high (dir < 0) before `end` (closed candles only). -1 = none.
-    static int momoSwingIndex(Series5 s, int end, int dir) {
-        int lastPivot = end - 1 - MOMO_PIVOT_RIGHT;
-        for (int j = lastPivot; j >= Math.max(MOMO_PIVOT_LEFT, end - MOMO_SWING_LOOKBACK); j--) {
-            boolean ok = true;
-            for (int k = 1; k <= MOMO_PIVOT_LEFT && ok; k++) ok = dir > 0 ? s.l[j] < s.l[j - k] : s.h[j] > s.h[j - k];
-            for (int k = 1; k <= MOMO_PIVOT_RIGHT && ok; k++) ok = dir > 0 ? s.l[j] <= s.l[j + k] : s.h[j] >= s.h[j + k];
-            if (ok) return j;
-        }
-        return -1;
-    }
-
     // 15M confirmation on CLOSED 15M candles. null = confirmed, otherwise the reason.
     static String momo15mProblem(Series5 s, long nowMs, int dir) {
         long cur15 = alignedStart(nowMs, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS);
@@ -1582,15 +2608,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return r;
     }
 
-    // Stage 1: momentum direction + 15M confirmation + 5M trigger candle + structure SL (closed candles only)
+    // Stage 1: momentum direction + 15M confirmation + 5M trigger candle (closed candles only)
     static int momoStage1(Series5 s, double price, long nowMs, Eval r) {
         String bad = validate5m(s, nowMs);
         if (bad != null) { fail(r, "5m_" + bad.substring(0, bad.indexOf(':')), bad); return 0; }
         long cur5 = alignedStart(nowMs, FIVE_MIN_MS, 0L);
         int end = closedEnd(s, cur5);
-        if (end < MOMO_SWING_LOOKBACK + 20 || s.t[end - 1] != cur5 - FIVE_MIN_MS) { fail(r, "5m_noClosed", "last CLOSED 5M candle missing / not enough 5M history"); return 0; }
-        for (int i = end - MOMO_SWING_LOOKBACK; i < end; i++)
-            if (s.t[i] - s.t[i - 1] != FIVE_MIN_MS) { fail(r, "5m_gap", "gap inside the last " + MOMO_SWING_LOOKBACK + " closed 5M candles"); return 0; }
+        if (end < 40 || s.t[end - 1] != cur5 - FIVE_MIN_MS) { fail(r, "5m_noClosed", "last CLOSED 5M candle missing / not enough 5M history"); return 0; }
+        for (int i = end - 20; i < end; i++)
+            if (s.t[i] - s.t[i - 1] != FIVE_MIN_MS) { fail(r, "5m_gap", "gap inside the last 20 closed 5M candles"); return 0; }
 
         // ---- 1. momentum (OR over 15M / 1H / 4H / 24H) ----
         r.changes = momoChanges(s, price, nowMs);
@@ -1618,23 +2644,17 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         r.atr5 = atr[end - 1];
         if (!(r.atr5 > 0)) { fail(r, "momo_atr", "5M ATR not ready"); return 0; }
 
-        // ---- 4. structure SL ----
-        int sw = momoSwingIndex(s, end, dir);
-        if (sw < 0) { fail(r, "momo_noSwing", "no confirmed 5M swing " + (dir > 0 ? "low" : "high") + " in the last " + MOMO_SWING_LOOKBACK + " closed 5M candles"); return 0; }
-        r.swing = dir > 0 ? s.l[sw] : s.h[sw];
-        r.sl = dir > 0 ? r.swing - MOMO_SL_BUFFER_ATR * r.atr5 : r.swing + MOMO_SL_BUFFER_ATR * r.atr5;
-
         r.brkLevel = dir > 0 ? s.h[k] : s.l[k];
         r.candleOpen = s.t[k];
-        r.trigReason = String.format("%s: %s [%s] | 15M ST + EMA%d/%d cross OK | 5M trigger %s O=%.6f H=%.6f L=%.6f C=%.6f | swing %.6f -> SL %.6f",
-                side, chs, r.tfsHit, MOMO_EMA_FAST, MOMO_EMA_SLOW, fmtTime(s.t[k]), s.o[k], s.h[k], s.l[k], s.c[k], r.swing, r.sl);
+        r.trigReason = String.format("%s: %s [%s] | 15M ST + EMA%d/%d cross OK | 5M trigger %s O=%.6f H=%.6f L=%.6f C=%.6f",
+                side, chs, r.tfsHit, MOMO_EMA_FAST, MOMO_EMA_SLOW, fmtTime(s.t[k]), s.o[k], s.h[k], s.l[k], s.c[k]);
         r.code = "momo_setup";
         r.reason = r.trigReason;
         r.dir = dir;
         return dir;
     }
 
-    // Stage 2: live break of the trigger candle, chase limit, price freshness, SL distance, liquidity
+    // Stage 2: live break of the trigger candle, chase limit, price freshness, spike, liquidity
     static void momoStage2(Series5 s, double price, long priceAgeMs, long nowMs, int dir, Eval r) {
         if (!(price > 0) || Double.isInfinite(price)) { fail(r, "noPrice", "no valid price"); return; }
         boolean isLong = dir > 0;
@@ -1645,17 +2665,13 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         if (priceAgeMs >= 0 && priceAgeMs > ENTRY_MAX_PRICE_AGE_MS) { fail(r, "stalePrice", "last trade is " + (priceAgeMs / 1000) + "s old"); return; }
         int end = closedEnd(s, alignedStart(nowMs, FIVE_MIN_MS, 0L));
         if (end > 0 && Math.abs(price - s.c[end - 1]) / s.c[end - 1] * 100 > ENTRY_SPIKE_JUMP_PCT) { fail(r, "spike", "live price jumped more than " + ENTRY_SPIKE_JUMP_PCT + "% from the last close"); return; }
-        String slp = slProblem(isLong, price, r.sl);
-        if (slp != null) { fail(r, "momo_slRange", slp); return; }
         if (ENTRY_LIQUIDITY_CHECK_ENABLED) {
             double nt = avgNotional(s, nowMs);
             if (!Double.isNaN(nt) && nt < ENTRY_MIN_AVG_5M_NOTIONAL_USDT) { fail(r, "illiquid", String.format("avg 5M traded notional %.1f < %.1f", nt, ENTRY_MIN_AVG_5M_NOTIONAL_USDT)); return; }
         }
-        double risk = Math.abs(price - r.sl);
         r.signal = isLong ? "BUY" : "SELL";
         r.code = "signal";
-        r.reason = String.format("MOMO %s | %s | live %.6f (%.2f x ATR beyond) | SL %.6f (%.2f%%) TP %.6f (1:%.1f)", isLong ? "LONG" : "SHORT", r.trigReason, price, ext,
-                r.sl, risk / price * 100, isLong ? price + MOMO_RISK_REWARD * risk : price - MOMO_RISK_REWARD * risk, MOMO_RISK_REWARD);
+        r.reason = String.format("MOMO %s | %s | live %.6f (%.2f x ATR beyond the trigger)", isLong ? "LONG" : "SHORT", r.trigReason, price, ext);
     }
 
     static Eval evaluateStage1(Series5 s, double price, long nowMs) {
@@ -1678,48 +2694,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     static String ctxOf(Eval ev) {
-        return String.format("MOMO %s | %s | trigger %.6f | SL %.6f", ev.signal, ev.tfsHit, ev.brkLevel, ev.sl).replace("\"", "'");
-    }
-
-    // =========================================================================
-    // SL / TP
-    // =========================================================================
-    // null = SL on the correct side and MOMO_MIN_SL_PERCENT .. MOMO_MAX_SL_PERCENT away from `entry`
-    static String slProblem(boolean isLong, double entry, double sl) {
-        if (!(entry > 0) || !(sl > 0)) return "invalid entry / SL";
-        if (isLong ? sl >= entry : sl <= entry) return String.format("structure SL %.6f is on the wrong side of entry %.6f", sl, entry);
-        double pct = Math.abs(entry - sl) / entry * 100;
-        if (pct < MOMO_MIN_SL_PERCENT) return String.format("SL distance %.2f%% < minimum %.2f%%", pct, MOMO_MIN_SL_PERCENT);
-        if (pct > MOMO_MAX_SL_PERCENT) return String.format("SL distance %.2f%% > maximum %.2f%%", pct, MOMO_MAX_SL_PERCENT);
-        return null;
-    }
-
-    // 1:2 SL / TP from the ACTUAL entry price
-    static SlTp computeMomoSlTp(boolean isLong, double entry, double slLevel, double tick) {
-        SlTp r = new SlTp();
-        String p = slProblem(isLong, entry, slLevel);
-        if (p != null) { r.reason = p; return r; }
-        double risk = Math.abs(entry - slLevel);
-        double sl = roundToTick(slLevel, tick);
-        double tp = roundToTick(isLong ? entry + MOMO_RISK_REWARD * risk : entry - MOMO_RISK_REWARD * risk, tick);
-        if (isLong ? (sl >= entry || tp <= entry) : (sl <= entry || tp >= entry)) { r.reason = "SL/TP collapsed onto entry after tick rounding"; return r; }
-        r.ok = true; r.sl = sl; r.tp = tp; r.risk = Math.abs(entry - sl);
-        return r;
-    }
-
-    // SL / TP for an order of `pair`: the structure SL stored at the signal
-    static SlTp computeSlTpFor(String pair, boolean isLong, double entry, double tick) {
-        double[] p = MOMO_PENDING_SL.get(pair);
-        if (p == null || (p[1] > 0) != isLong || System.currentTimeMillis() - (long) p[2] > MOMO_SL_VALID_MS) {
-            SlTp r = new SlTp(); r.reason = "no fresh structure SL stored for this signal"; return r;
-        }
-        return computeMomoSlTp(isLong, entry, p[0], tick);
-    }
-
-    // Protection for an open position the bot has no saved SL / TP for (e.g. after a restart): SL at MOMO_MAX_SL_PERCENT, TP 1:2
-    static SlTp computeFallbackSlTp(boolean isLong, double entry, double tick) {
-        double sl = isLong ? entry * (1 - MOMO_MAX_SL_PERCENT / 100.0) : entry * (1 + MOMO_MAX_SL_PERCENT / 100.0);
-        return computeMomoSlTp(isLong, entry, sl, tick);
+        return String.format("MOMO %s | %s | trigger %.6f", ev.signal, ev.tfsHit, ev.brkLevel).replace("\"", "'");
     }
 
     // =========================================================================
@@ -1739,7 +2714,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         if (rv.reason == null) {
             String rp = momoRankProblem(pair, isLong ? 1 : -1, now, COINS_TO_TRADE.length);
             if (rp != null) rv.reason = "pre-order " + rp;
-            else MOMO_PENDING_SL.put(pair, new double[]{ev.sl, isLong ? 1 : -1, System.currentTimeMillis()});
         }
         if (rv.reason == null) {
             String m = marketSafetyReason(pair, isLong);
@@ -1755,23 +2729,40 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     // Main loop - one cycle per minute
     // =========================================================================
+    // =========================================================================
+    // Main loop — one cycle per minute
+    // =========================================================================
     public static void main(String[] args) {
         if (args.length > 0 && "--selftest".equals(args[0])) {
             System.exit(selfTest() ? 0 : 1);
             return;
         }
         System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
-                + " | MOMO v2: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
+                + " | MOMO v2 ENTRY: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
                 + "% (top " + MOMO_TOP_GAINERS + " gainers / " + MOMO_TOP_LOSERS + " losers per timeframe) -> 15M Supertrend(" + MOMO_ST_PERIOD + "," + MOMO_ST_MULTIPLIER
-                + ") + EMA" + MOMO_EMA_FAST + "/" + MOMO_EMA_SLOW + " cross (last " + MOMO_CROSS_LOOKBACK + ") -> 5M trigger break | SL = 5M swing +/- " + MOMO_SL_BUFFER_ATR
-                + " x ATR (" + MOMO_MIN_SL_PERCENT + "%.." + MOMO_MAX_SL_PERCENT + "%) | TP 1:" + MOMO_RISK_REWARD + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
-                + " | leverage=" + LEVERAGE + "x | max positions=" + MAX_OPEN_POSITIONS + " (" + COINS_TO_TRADE.length + " symbols) ===");
+                + ") + EMA" + MOMO_EMA_FAST + "/" + MOMO_EMA_SLOW + " cross (last " + MOMO_CROSS_LOOKBACK + ") -> 5M trigger break | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
+                + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | leverage=" + LEVERAGE + "x | liquid list=" + USE_LIQUID_LIST
+                + " (" + COINS_TO_TRADE.length + " symbols) ===");
+        System.out.println("=== Break-even + profit lock: " + (BREAKEVEN_ENABLED
+                ? "ENABLED (trigger " + BREAKEVEN_TRIGGER_PERCENT + "%, SL locked at entry +/- " + PROFIT_LOCK_PERCENT + "%)"
+                : "DISABLED") + (LIVE_TRADING_ENABLED ? "" : " — not applied in PAPER mode") + " ===");
+        if (BREAKEVEN_ENABLED && BREAKEVEN_TRIGGER_PERCENT <= PROFIT_LOCK_PERCENT)
+            System.err.println("WARNING: BREAKEVEN_TRIGGER_PERCENT should be greater than PROFIT_LOCK_PERCENT, otherwise the lock level can never be placed");
+        System.out.println("=== Trailing SL/TP: " + (TRAILING_ENABLED
+                ? "ENABLED (activation " + TRAIL_ACTIVATION_PERCENT + "%, step " + TRAIL_STEP_PERCENT + "%, check every " + (TRAIL_CHECK_INTERVAL_MS / 1000) + "s)"
+                : "DISABLED (fixed SL/TP only)") + (LIVE_TRADING_ENABLED ? "" : " — not applied in PAPER mode") + " ===");
+        System.out.println("=== Portfolio V2: target " + (PORTFOLIO_PROFIT_TARGET_ENABLED ? PORTFOLIO_PROFIT_TARGET_PERCENT + "%" : "OFF")
+                + " of LOCKED MARGIN | breakeven " + (PORTFOLIO_BREAKEVEN_ENABLED ? "ON" : "OFF")
+                + " | trailing " + (PORTFOLIO_TRAILING_ENABLED ? "ON" : "OFF") + " | max-loss " + (PORTFOLIO_MAX_LOSS_ENABLED ? PORTFOLIO_MAX_LOSS_PERCENT + "%" : "OFF")
+                + " | check every " + (PORTFOLIO_CHECK_INTERVAL_MS / 1000) + "s | re-entry pause " + (PORTFOLIO_REENTRY_PAUSE_MS / 1000) + "s"
+                + (LIVE_TRADING_ENABLED ? "" : " | PAPER: simulated positions, state not persisted") + " ===");
+        validatePortfolioConfig();
         if (LIVE_TRADING_ENABLED && (API_KEY == null || API_SECRET == null)) {
             System.err.println("FATAL: LIVE_TRADING_ENABLED but DELTA_API_KEY / DELTA_API_SECRET are not set");
             return;
         }
         initInstrumentCache();
-        if (LIVE_TRADING_ENABLED) loadTradeState();
+        if (LIVE_TRADING_ENABLED) { loadTradeState(); loadPortfolioState(); }
 
         while (true) {
             try {
@@ -1791,42 +2782,39 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         }
     }
 
-    private static void runCycle() {
-        Set<String> active;
-        if (LIVE_TRADING_ENABLED) {
-            active = getActivePositions();
-            if (active == null) {
-                System.err.println("Positions API failed - skipping this cycle (no entries, no cleanup).");
-                return;
-            }
-            System.out.println("Active positions: " + active);
-            handleClosedTrades(active);
-        } else {
-            active = new HashSet<>();
-            updatePaperTrades();
-        }
-        if (active.size() + paperTrades.size() >= MAX_OPEN_POSITIONS) System.out.println("MAX_OPEN_POSITIONS reached - skipping entries.");
-        else runEntryScan(active);
-        if (LIVE_TRADING_ENABLED) ensureTpSlForOpenPositions();  // ALWAYS runs - protection never depends on entry filters
-    }
-
     private static void runEntryScan(Set<String> active) {
         Map<String, Integer> rej = new TreeMap<>();
         int stage2 = 0, signals = 0;
+
         for (String pair : COINS_TO_TRADE) {
             try {
+                // The scan of hundreds of symbols can take longer than the trailing interval, so trailing is also
+                // checked from inside the scan loop (same thread -> no concurrent order/TP-SL calls).
+                if (LIVE_TRADING_ENABLED && System.currentTimeMillis() - lastTrailPassMs >= TRAIL_CHECK_INTERVAL_MS) runTrailingPass();
+
+                // Portfolio checks also run from inside the scan loop (rate limited), so they never wait for a full scan.
+                if (PARAMS.anyEnabled()) runPortfolioProfitCheck();
+                String gate = portfolioBlockReason(active.size() + paperTrades.size());
+                if (gate != null) {
+                    System.out.println("  [PORTFOLIO] entries blocked — scan stopped: " + gate);
+                    break;
+                }
+
                 if (active.size() + paperTrades.size() >= MAX_OPEN_POSITIONS) break;
-                if (active.contains(pair) || paperTrades.containsKey(pair)) continue;   // one position per symbol, no reversal
+                if (active.contains(pair) || paperTrades.containsKey(pair)) continue;   // no duplicate / conflicting position per symbol
                 if (System.currentTimeMillis() - lastTradeTime.getOrDefault(pair, 0L) < COOLDOWN_MS) continue;
 
+                // ---- data: hourly-cached history + ONE small 5M request ----
                 Series5 s = getSeries(pair, System.currentTimeMillis());
                 if (s == null) { reject(rej, "noData"); continue; }
-                momoRecord(pair, s, System.currentTimeMillis());                       // scanner
+                momoRecord(pair, s, System.currentTimeMillis());                       // momentum scanner (15M / 1H / 4H / 24H)
 
+                // ---- STAGE 1: momentum + 15M Supertrend / EMA10-20 cross + 5M trigger candle (closed candles) ----
                 long now0 = System.currentTimeMillis();
                 Eval quick = evaluateStage1(s, s.c[s.n - 1], now0);
                 if (quick.dir == 0) { reject(rej, quick.code); continue; }
 
+                // ---- STAGE 2: live break of the 5M trigger candle + safety checks with the real live price ----
                 stage2++;
                 double[] lp = getLastTradeInfo(pair);
                 long now1 = System.currentTimeMillis();
@@ -1836,11 +2824,12 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                     if (LOG_NO_TRADE_DETAIL && !ev.code.equals("trigger")) logEval(pair, ev);
                     continue;
                 }
+
                 boolean isLong = ev.signal.equals("BUY");
                 String rp = momoRankProblem(pair, isLong ? 1 : -1, System.currentTimeMillis(), COINS_TO_TRADE.length);
                 if (rp != null) { reject(rej, "momo_rank"); if (LOG_NO_TRADE_DETAIL) System.out.println("  [MOMO] " + pair + " - " + rp); continue; }
-
                 String sigKey = pair + "|" + (isLong ? "LONG" : "SHORT");
+                // ONE entry per symbol + direction per 5M trigger candle (ev.candleOpen = start of the trigger candle)
                 if (isSignalRegistered(lastSignalCandle, sigKey, ev.candleOpen)) { reject(rej, "duplicateSignal"); continue; }
                 String attKey = sigKey + "|" + ev.candleOpen;
                 if (signalAttempts.size() > 5000) signalAttempts.clear();
@@ -1884,21 +2873,20 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         File tmpDir = new File(System.getProperty("java.io.tmpdir"), "dcx-selftest-" + System.nanoTime());
         tmpDir.mkdirs();
         tradeStateFile = new File(tmpDir, "trade_state_test.json").getPath();
+        portfolioStateFile = new File(tmpDir, "portfolio_state_test.json").getPath();
 
-        System.out.println("[Test] SL / TP 1:2");
-        SlTp l = computeMomoSlTp(true, 100.0, 99.0, 0.01), sh = computeMomoSlTp(false, 100.0, 101.0, 0.01);
-        check("LONG: entry 100, SL 99 -> TP 102", l.ok && Math.abs(l.sl - 99.0) < 1e-9 && Math.abs(l.tp - 102.0) < 1e-9);
-        check("SHORT: entry 100, SL 101 -> TP 98", sh.ok && Math.abs(sh.sl - 101.0) < 1e-9 && Math.abs(sh.tp - 98.0) < 1e-9);
-        check("TP follows the ACTUAL entry (fill 100.4, SL 99 -> TP 103.2)", Math.abs(computeMomoSlTp(true, 100.4, 99.0, 0.01).tp - 103.2) < 1e-9);
-        check("SL closer than the minimum is rejected", !computeMomoSlTp(true, 100.0, 99.8, 0.01).ok);
-        check("SL further than the maximum is rejected", !computeMomoSlTp(true, 100.0, 96.0, 0.01).ok);
-        check("SL on the wrong side is rejected", !computeMomoSlTp(true, 100.0, 100.5, 0.01).ok && !computeMomoSlTp(false, 100.0, 99.5, 0.01).ok);
-        MOMO_PENDING_SL.clear();
-        check("no stored structure SL -> no order SL/TP", !computeSlTpFor("X", true, 100, 0.01).ok);
-        MOMO_PENDING_SL.put("X", new double[]{99.0, 1, System.currentTimeMillis()});
-        check("stored structure SL -> 1:2 SL/TP, only for its own direction", computeSlTpFor("X", true, 100, 0.01).ok && !computeSlTpFor("X", false, 100, 0.01).ok);
-        MOMO_PENDING_SL.clear();
-        check("fallback protection: SL at the maximum distance, TP 1:2", computeFallbackSlTp(true, 100, 0.01).ok && Math.abs(computeFallbackSlTp(true, 100, 0.01).tp - 106.0) < 1e-9);
+        System.out.println("[Test] Fixed SL / TP, break-even, trailing");
+        SlTp l = computeFixedSlTp(true, 100.0, 0.0001), sh = computeFixedSlTp(false, 100.0, 0.0001);
+        check("LONG fixed SL / TP from the entry", l.ok && Math.abs(l.sl - 100 * (1 - FIXED_SL_PERCENT / 100)) < 1e-6 && Math.abs(l.tp - 100 * (1 + FIXED_TP_PERCENT / 100)) < 1e-6);
+        check("SHORT fixed SL / TP from the entry", sh.ok && Math.abs(sh.sl - 100 * (1 + FIXED_SL_PERCENT / 100)) < 1e-6 && Math.abs(sh.tp - 100 * (1 - FIXED_TP_PERCENT / 100)) < 1e-6);
+        BeStep be0 = computeBreakeven(true, 100, l.sl, 100 * (1 + BREAKEVEN_TRIGGER_PERCENT / 200), 0.0001);
+        BeStep be1 = computeBreakeven(true, 100, l.sl, 100 * (1 + BREAKEVEN_TRIGGER_PERCENT / 100) + 0.01, 0.0001);
+        check("break-even: no move before the trigger", !be0.move);
+        check("break-even: SL moves to entry + lock after the trigger", be1.move && Math.abs(be1.newSl - 100 * (1 + PROFIT_LOCK_PERCENT / 100)) < 1e-6);
+        TrailStep tr0 = computeTrail(true, 100, l.sl, l.tp, 100 * (1 + TRAIL_ACTIVATION_PERCENT / 200), false, 0, 0.0001);
+        TrailStep tr1 = computeTrail(true, 100, l.sl, l.tp, 100 * (1 + (TRAIL_ACTIVATION_PERCENT + 2 * TRAIL_STEP_PERCENT) / 100), false, 0, 0.0001);
+        check("trailing: inactive below the activation", !tr0.active);
+        check("trailing: active and SL / TP moved together after activation + steps", tr1.active && tr1.move && tr1.newSl > l.sl && Math.abs((tr1.newTp - tr1.newSl) - (l.tp - l.sl)) < 1e-6);
 
         System.out.println("[Test] Momentum direction (OR over 15M / 1H / 4H / 24H)");
         check("only 24H beyond +6% -> LONG", momoDirection(new double[]{0.2, 0.5, 1.0, 7.0}) == 1);
@@ -1933,13 +2921,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         check("a stale record is ignored", momoRankProblem("OLD", 1, t, 61) != null && momoRankProblem("G29", 1, t, 61) == null);
         MOMO_SCAN.clear();
 
-        System.out.println("[Test] Confirmed 5M swing (no future candle)");
-        Series5 w = new Series5(10);
-        double[] lows = {10, 9, 8, 9, 10, 11, 12, 13, 14, 15};
-        for (int i = 0; i < 10; i++) { w.t[i] = i * FIVE_MIN_MS; w.l[i] = lows[i]; w.h[i] = lows[i] + 1; w.o[i] = w.c[i] = lows[i] + 0.5; }
-        check("swing low found (2 left / 2 right)", momoSwingIndex(w, 10, 1) == 2);
-        check("a swing that still needs a future candle is not used", momoSwingIndex(w, 4, 1) == -1);
-
         System.out.println("[Test] Decision");
         Series5 flat = momoMarket(1, 0.3, 12, last);
         Eval ef = evaluateStage1(flat, flat.c[flat.n - 1], now);
@@ -1961,7 +2942,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
 
 }
-
 
 
 
