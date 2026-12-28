@@ -189,11 +189,12 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Data fetching
     // =========================================================================
     static final int  MAX_BARS_PER_CALL = 500;
-    static final long MIN_REQUEST_GAP_MS = 60L;
+    static final long MIN_REQUEST_GAP_MS = 200L;             // at most ~5 public requests per second (CoinDCX answers HTTP 429 above its limit)
     static final int  CANDLE_MAX_RETRIES = 3;                // candle request retries on HTTP 429 / 5xx / network error
-    static final long CANDLE_RETRY_BACKOFF_MS = 1_000L;      // wait 1s, 2s, 3s between the retries
+    static final long CANDLE_RETRY_BACKOFF_MS = 2_000L;      // wait 2s, 4s between the retries
+    static final long RATE_LIMIT_PAUSE_MS = 20_000L;         // after an HTTP 429 every public request waits this long (all requests share the limit)
 
-    static final int HIST_5M       = 1800;   // 5M history kept per symbol (150h; the 24H change needs 288 candles). Refreshed once per hour (incremental)
+    static final int HIST_5M       = 400;    // 5M history kept per symbol (~33h: the 24H change needs 288 candles, the 15M EMA needs 180). ONE request, refreshed once per hour (incremental)
     static final int SCAN_FETCH_5M = 80;     // small request every minute for the newest 5M candles
 
     // =========================================================================
@@ -638,8 +639,14 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return out;
     }
 
+    private static volatile long rateLimitedUntil = 0;   // set when CoinDCX answers HTTP 429
+
     private static synchronized void throttle() {
         long now = System.currentTimeMillis();
+        if (now < rateLimitedUntil) {
+            try { Thread.sleep(rateLimitedUntil - now); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            now = System.currentTimeMillis();
+        }
         long wait = MIN_REQUEST_GAP_MS - (now - lastRequestAt);
         if (wait > 0) {
             try { Thread.sleep(wait); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
@@ -664,7 +671,12 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                     break;                                   // valid answer without data (e.g. unknown pair) -> no retry
                 }
                 last = "HTTP " + code;
-                if (code != 429 && code < 500) break;        // only rate-limit / server errors are retried
+                if (code == 429) {                           // rate limit: pause ALL public requests, then retry
+                    rateLimitedUntil = System.currentTimeMillis() + RATE_LIMIT_PAUSE_MS;
+                    System.out.println("  [RATE-LIMIT] CoinDCX HTTP 429 on " + pair + " - pausing public requests for " + (RATE_LIMIT_PAUSE_MS / 1000) + "s");
+                    continue;
+                }
+                if (code < 500) break;                       // only rate-limit / server errors are retried
             } catch (Exception e) {
                 last = e.getClass().getSimpleName() + ": " + e.getMessage();
             }
@@ -929,6 +941,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     public static double getLastPrice(String pair) {
         try {
+            throttle();
             HttpURLConnection conn = openGet(PUBLIC_API_URL + "/market_data/trade_history?pair=" + pair + "&limit=1");
             if (conn.getResponseCode() == 200) {
                 String r = readStream(conn.getInputStream());
@@ -1098,6 +1111,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // ---- live price with the age of the last trade (age -1 = unknown) ----
     static double[] getLastTradeInfo(String pair) {
         try {
+            throttle();
             HttpURLConnection conn = openGet(PUBLIC_API_URL + "/market_data/trade_history?pair=" + pair + "&limit=1");
             if (conn.getResponseCode() == 200) {
                 String r = readStream(conn.getInputStream());
@@ -2861,6 +2875,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
 
 }
+
 
 
 
