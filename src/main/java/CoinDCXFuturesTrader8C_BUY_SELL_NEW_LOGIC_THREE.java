@@ -21,12 +21,14 @@ import java.util.stream.Stream;
 // =============================================================================
 // CoinDCX FUTURES BOT - MOMENTUM STRATEGY (MOMO v2)
 //
-//   1. MOMENTUM - rolling % change of every symbol on 15M / 1H / 4H / 24H (live price vs the price that long ago), OR condition:
-//        LONG  candidate: ANY timeframe change >= +its threshold (MOMO_CHANGE_15M / 1H / 4H / 24H)
-//        SHORT candidate: ANY timeframe change <= -its threshold
+//   1. TOP MOVERS - rolling % change of every symbol on 15M / 1H / 4H / 24H (live price vs the price that long ago), OR condition:
+//        LONG  candidate: in the top MOMO_TOP_N GAINERS of ANY timeframe (and that change >= +its minimum MOMO_CHANGE_xx)
+//        SHORT candidate: in the top MOMO_TOP_N LOSERS  of ANY timeframe (and that change <= -its minimum)
 //        one timeframe says LONG and another says SHORT -> no trade
 //   2. ENTRY (closed 15M candles): EMA10 crossed EMA20 in the trade direction within the last MOMO_CROSS_LOOKBACK candles
-//        and EMA10 is still on that side  ->  entry at the live price.
+//        and EMA10 is still on that side.
+//   3. MARKET MOOD: SHORT mood = at least MOOD_BREADTH_PERCENT of the scanned symbols are down on 4H AND on 24H, and BTC is down on 24H;
+//        LONG mood = the same upwards. SHORT mood -> LONG entries blocked, LONG mood -> SHORT entries blocked, otherwise both allowed.
 //   EXIT (unchanged): fixed SL / TP (% of the actual average entry), break-even + profit lock and dynamic trailing per position,
 //        portfolio V2 (hard target, breakeven, trailing floor, max loss, close-all) - see the switches below.
 //   One open position per symbol, no automatic reversal, MAX_OPEN_POSITIONS respected.
@@ -158,11 +160,19 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     static final boolean MOMO_ENABLE_LONG  = true;
     static final boolean MOMO_ENABLE_SHORT = true;
-    // rolling % change thresholds (OR condition) - one field per timeframe
+    // minimum rolling % change per timeframe for a symbol to count as a mover (OR condition)
     static final double  MOMO_CHANGE_15M = 2.0;
     static final double  MOMO_CHANGE_1H  = 2.0;
     static final double  MOMO_CHANGE_4H  = 2.0;
     static final double  MOMO_CHANGE_24H = 2.0;
+    // top movers (per timeframe)
+    static final int     MOMO_TOP_N = 10;                     // top N gainers (LONG) / top N losers (SHORT) of each timeframe
+    static final double  MOMO_MIN_SCANNED_FRACTION = 0.60;    // share of the symbol list that must have a fresh change before the ranking is used
+    static final long    MOMO_RANK_FRESH_MS = 30 * 60_000L;   // a recorded change is used in the ranking / mood for this long (a full scan takes minutes)
+    // market mood
+    static final boolean MOOD_FILTER_ENABLED = true;
+    static final double  MOOD_BREADTH_PERCENT = 60.0;         // share of symbols down (SHORT mood) / up (LONG mood) on 4H AND 24H
+    static final String  MOOD_BTC_PAIR = "B-BTC_USDT";
     // 15M EMA cross
     static final int     MOMO_EMA_FAST = 10;
     static final int     MOMO_EMA_SLOW = 20;
@@ -2553,6 +2563,81 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return sum / VOLUME_AVG_BARS;
     }
 
+    // ---- scanner: every symbol's rolling changes, used for the top-movers ranking and the market mood ----
+    static final Map<String, double[]> MOMO_SCAN = new ConcurrentHashMap<>();     // symbol -> {change 15M, 1H, 4H, 24H, time ms}
+
+    static void momoRecord(String pair, Series5 s, long nowMs) {
+        if (s == null || s.n == 0) { MOMO_SCAN.remove(pair); return; }
+        double nt = avgNotional(s, nowMs);
+        if (!pair.equals(MOOD_BTC_PAIR) && ENTRY_LIQUIDITY_CHECK_ENABLED && !Double.isNaN(nt) && nt < ENTRY_MIN_AVG_5M_NOTIONAL_USDT) { MOMO_SCAN.remove(pair); return; }
+        double[] c = momoChanges(s, s.c[s.n - 1], nowMs);
+        double[] rec = Arrays.copyOf(c, c.length + 1);
+        rec[c.length] = nowMs;
+        MOMO_SCAN.put(pair, rec);
+    }
+
+    static Map<String, double[]> momoFresh(long nowMs) {
+        Map<String, double[]> m = new HashMap<>();
+        for (Map.Entry<String, double[]> e : MOMO_SCAN.entrySet()) {
+            double[] v = e.getValue();
+            if (nowMs - (long) v[v.length - 1] <= MOMO_RANK_FRESH_MS) m.put(e.getKey(), v);
+        }
+        return m;
+    }
+
+    // null = the symbol is in the top MOMO_TOP_N gainers (dir > 0) / losers (dir < 0) of AT LEAST ONE timeframe, otherwise the reason
+    static String momoRankProblem(String pair, int dir, long nowMs, int universe) {
+        Map<String, double[]> fresh = momoFresh(nowMs);
+        int need = (int) Math.ceil(universe * MOMO_MIN_SCANNED_FRACTION);
+        if (fresh.size() < need) return "scanner warming up: " + fresh.size() + " of " + need + " symbols scanned";
+        double[] mine = fresh.get(pair);
+        if (mine == null) return "scanner: no fresh / liquid change for " + pair;
+        StringBuilder why = new StringBuilder();
+        for (int k = 0; k < MOMO_TF_MS.length; k++) {
+            double m = mine[k], th = MOMO_TF_THRESHOLD[k];
+            if (Double.isNaN(m) || (dir > 0 ? m < th : m > -th)) continue;
+            int rank = 1;
+            for (double[] v : fresh.values()) {
+                double x = v[k];
+                if (!Double.isNaN(x) && (dir > 0 ? x > m : x < m)) rank++;
+            }
+            if (rank <= MOMO_TOP_N) return null;
+            why.append(String.format(" %s rank %d", MOMO_TF_NAMES[k], rank));
+        }
+        return why.length() == 0 ? "scanner: no timeframe beyond its minimum" : "scanner: not in the top " + MOMO_TOP_N + (dir > 0 ? " gainers" : " losers") + ":" + why;
+    }
+
+    // Market mood: +1 LONG, -1 SHORT, 0 neutral / unknown. desc[0] receives a readable summary.
+    static int marketMood(long nowMs, int universe, String[] desc) {
+        Map<String, double[]> fresh = momoFresh(nowMs);
+        int need = (int) Math.ceil(universe * MOMO_MIN_SCANNED_FRACTION);
+        if (fresh.size() < need) { if (desc != null) desc[0] = "unknown (" + fresh.size() + " of " + need + " symbols scanned)"; return 0; }
+        int n4 = 0, up4 = 0, dn4 = 0, n24 = 0, up24 = 0, dn24 = 0;
+        for (double[] v : fresh.values()) {
+            if (!Double.isNaN(v[2])) { n4++; if (v[2] > 0) up4++; else if (v[2] < 0) dn4++; }
+            if (!Double.isNaN(v[3])) { n24++; if (v[3] > 0) up24++; else if (v[3] < 0) dn24++; }
+        }
+        double[] btc = fresh.get(MOOD_BTC_PAIR);
+        double btc24 = btc == null ? Double.NaN : btc[3];
+        double pu4 = n4 > 0 ? 100.0 * up4 / n4 : 0, pd4 = n4 > 0 ? 100.0 * dn4 / n4 : 0;
+        double pu24 = n24 > 0 ? 100.0 * up24 / n24 : 0, pd24 = n24 > 0 ? 100.0 * dn24 / n24 : 0;
+        int mood = 0;
+        if (pd4 >= MOOD_BREADTH_PERCENT && pd24 >= MOOD_BREADTH_PERCENT && btc24 < 0) mood = -1;
+        else if (pu4 >= MOOD_BREADTH_PERCENT && pu24 >= MOOD_BREADTH_PERCENT && btc24 > 0) mood = 1;
+        if (desc != null) desc[0] = String.format("%s | 4H: %.0f%% up / %.0f%% down | 24H: %.0f%% up / %.0f%% down | BTC 24H %.2f%%",
+                mood > 0 ? "LONG" : mood < 0 ? "SHORT" : "NEUTRAL", pu4, pd4, pu24, pd24, btc24);
+        return mood;
+    }
+
+    // null = the trade direction is allowed by the market mood
+    static String moodProblem(int dir, long nowMs, int universe) {
+        if (!MOOD_FILTER_ENABLED) return null;
+        String[] d = new String[1];
+        int mood = marketMood(nowMs, universe, d);
+        if (mood != 0 && mood != dir) return "market mood " + d[0] + " - " + (dir > 0 ? "LONG" : "SHORT") + " blocked";
+        return null;
+    }
+
     // 15M EMA10 / EMA20 cross on CLOSED 15M candles. Returns the start of the cross candle, or -1 (reason in r).
     static long momoEmaCross(Series5 s, long nowMs, int dir, Eval r) {
         long cur15 = alignedStart(nowMs, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS);
@@ -2649,7 +2734,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // =========================================================================
-    // Pre-order revalidation: the full decision again with the live price + market check
+    // Pre-order revalidation: the full decision again with the live price + top-movers rank + market mood + market check
     // =========================================================================
     private static Revalidation revalidateBeforeOrder(String pair, boolean isLong) {
         Revalidation rv = new Revalidation();
@@ -2662,6 +2747,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         else ev = evaluateFull(s, rv.price, (long) lp[1], System.currentTimeMillis());
         String want = isLong ? "BUY" : "SELL";
         rv.reason = ev.signal.equals(want) ? null : "pre-order revalidation: now " + ev.signal + " - " + ev.reason;
+        if (rv.reason == null && s != null) {
+            momoRecord(pair, s, now);
+            String rp = momoRankProblem(pair, isLong ? 1 : -1, now, COINS_TO_TRADE.length);
+            if (rp != null) rv.reason = "pre-order " + rp;
+        }
+        if (rv.reason == null) {
+            String mp = moodProblem(isLong ? 1 : -1, now, COINS_TO_TRADE.length);
+            if (mp != null) rv.reason = "pre-order " + mp;
+        }
         if (rv.reason == null) {
             String m = marketSafetyReason(pair, isLong);
             if (m != null) rv.reason = "pre-order market check: " + m;
@@ -2686,7 +2780,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         }
         System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
                 + " | MOMO ENTRY: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
-                + "% -> 15M EMA" + MOMO_EMA_FAST + "/" + MOMO_EMA_SLOW + " cross in that direction (last " + MOMO_CROSS_LOOKBACK + " closed 15M candles) | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
+                + "% minimum, top " + MOMO_TOP_N + " gainers / losers per timeframe -> 15M EMA" + MOMO_EMA_FAST + "/" + MOMO_EMA_SLOW + " cross in that direction (last " + MOMO_CROSS_LOOKBACK
+                + " closed 15M candles) | market mood filter=" + (MOOD_FILTER_ENABLED ? "ON (" + MOOD_BREADTH_PERCENT + "% breadth on 4H+24H + BTC 24H)" : "OFF") + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
                 + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | leverage=" + LEVERAGE + "x | liquid list=" + USE_LIQUID_LIST
                 + " (" + COINS_TO_TRADE.length + " symbols) ===");
         System.out.println("=== Break-even + profit lock: " + (BREAKEVEN_ENABLED
@@ -2753,6 +2848,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 // ---- data: hourly-cached history + ONE small 5M request ----
                 Series5 s = getSeries(pair, System.currentTimeMillis());
                 if (s == null) { reject(rej, "noData"); continue; }
+                momoRecord(pair, s, System.currentTimeMillis());                       // scanner: top movers + market mood
 
                 // ---- STAGE 1: momentum (15M / 1H / 4H / 24H, OR) + 15M EMA10/20 cross in that direction ----
                 long now0 = System.currentTimeMillis();
@@ -2771,6 +2867,10 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 }
 
                 boolean isLong = ev.signal.equals("BUY");
+                String rp = momoRankProblem(pair, isLong ? 1 : -1, System.currentTimeMillis(), COINS_TO_TRADE.length);
+                if (rp != null) { reject(rej, "notTopMover"); if (LOG_NO_TRADE_DETAIL) System.out.println("  [MOMO] " + pair + " - " + rp); continue; }
+                String mp = moodProblem(isLong ? 1 : -1, System.currentTimeMillis(), COINS_TO_TRADE.length);
+                if (mp != null) { reject(rej, "marketMood"); if (LOG_NO_TRADE_DETAIL) System.out.println("  [MOOD] " + pair + " - " + mp); continue; }
                 String sigKey = pair + "|" + (isLong ? "LONG" : "SHORT");
                 // ONE entry per symbol + direction per EMA cross (ev.candleOpen = start of the 15M cross candle)
                 if (isSignalRegistered(lastSignalCandle, sigKey, ev.candleOpen)) { reject(rej, "duplicateSignal"); continue; }
@@ -2785,6 +2885,9 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 System.err.println("Error on " + pair + ": " + ex.getMessage());
             }
         }
+        String[] moodDesc = new String[1];
+        marketMood(System.currentTimeMillis(), COINS_TO_TRADE.length, moodDesc);
+        System.out.println("=== Market mood: " + moodDesc[0] + (MOOD_FILTER_ENABLED ? "" : " (filter OFF)") + " ===");
         System.out.println("=== Scan complete | mode=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER") + " stage2=" + stage2
                 + " signals=" + signals + " | rejections=" + rej + (candleFailures.isEmpty() ? "" : " | candle request failures=" + candleFailures) + " ===");
         candleFailures.clear();
@@ -2863,6 +2966,35 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         check("signal id = start of the 15M cross candle", fu.candleOpen > 0 && fu.candleOpen % FIFTEEN_MIN_MS == 0);
         check("stale price -> no entry", !"BUY".equals(evaluateFull(up, up.c[up.n - 1], ENTRY_MAX_PRICE_AGE_MS + 1000L, now).signal));
 
+        System.out.println("[Test] Top movers (top N per timeframe, OR)");
+        MOMO_SCAN.clear();
+        long t = System.currentTimeMillis();
+        for (int i = 0; i < 30; i++) MOMO_SCAN.put("G" + i, new double[]{0, 2.0 + i, 0, 0, t});
+        for (int i = 0; i < 30; i++) MOMO_SCAN.put("L" + i, new double[]{0, -2.0 - i, 0, 0, t});
+        MOMO_SCAN.put("D", new double[]{0, 0.5, 0, 40.0, t});
+        check("top 1H gainer passes", momoRankProblem("G29", 1, t, 61) == null);
+        check("rank " + (MOMO_TOP_N + 1) + " is outside, rank " + MOMO_TOP_N + " inside", momoRankProblem("G" + (29 - MOMO_TOP_N), 1, t, 61) != null && momoRankProblem("G" + (30 - MOMO_TOP_N), 1, t, 61) == null);
+        check("top 1H loser passes for SHORT", momoRankProblem("L29", -1, t, 61) == null);
+        check("a gainer is never a SHORT candidate", momoRankProblem("G29", -1, t, 61) != null);
+        check("24H top gainer alone (OR) qualifies", momoRankProblem("D", 1, t, 61) == null);
+        check("scanner warm-up blocks the ranking", momoRankProblem("G29", 1, t, 1000) != null);
+
+        System.out.println("[Test] Market mood");
+        MOMO_SCAN.clear();
+        for (int i = 0; i < 80; i++) MOMO_SCAN.put("D" + i, new double[]{0, 0, -1, -3, t});
+        for (int i = 0; i < 20; i++) MOMO_SCAN.put("U" + i, new double[]{0, 0, 1, 3, t});
+        MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, -0.5, -2, t});
+        check("80% down + BTC down -> SHORT mood", marketMood(t, 101, null) == -1);
+        check("SHORT mood blocks LONG, allows SHORT", moodProblem(1, t, 101) != null && moodProblem(-1, t, 101) == null);
+        MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, -0.5, 2, t});
+        check("breadth down but BTC up -> NEUTRAL (both allowed)", marketMood(t, 101, null) == 0 && moodProblem(1, t, 101) == null);
+        MOMO_SCAN.clear();
+        for (int i = 0; i < 70; i++) MOMO_SCAN.put("U" + i, new double[]{0, 0, 1, 3, t});
+        for (int i = 0; i < 30; i++) MOMO_SCAN.put("D" + i, new double[]{0, 0, -1, -3, t});
+        MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, 0.5, 2, t});
+        check("70% up + BTC up -> LONG mood, SHORT blocked", marketMood(t, 101, null) == 1 && moodProblem(-1, t, 101) != null);
+        MOMO_SCAN.clear();
+
         System.out.println("[Test] Order helpers");
         check("filled 40% of 10 = partial", isPartialFill(10, 4));
         check("fully filled is not partial", !isPartialFill(10, 10));
@@ -2875,6 +3007,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
 
 }
+
 
 
 
