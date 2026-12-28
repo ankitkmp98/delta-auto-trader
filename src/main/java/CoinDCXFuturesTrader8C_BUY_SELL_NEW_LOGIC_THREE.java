@@ -161,12 +161,12 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean MOMO_ENABLE_LONG  = true;
     static final boolean MOMO_ENABLE_SHORT = true;
     // minimum rolling % change per timeframe for a symbol to count as a mover (OR condition)
-    static final double  MOMO_CHANGE_15M = 2.0;
+    static final double  MOMO_CHANGE_15M = 1.0;
     static final double  MOMO_CHANGE_1H  = 2.0;
     static final double  MOMO_CHANGE_4H  = 2.0;
     static final double  MOMO_CHANGE_24H = 2.0;
     // top movers (per timeframe)
-    static final int     MOMO_TOP_N = 10;                     // top N gainers (LONG) / top N losers (SHORT) of each timeframe
+    static final int     MOMO_TOP_N = 25;                     // top N gainers (LONG) / top N losers (SHORT) of each timeframe
     static final double  MOMO_MIN_SCANNED_FRACTION = 0.60;    // share of the symbol list that must have a fresh change before the ranking is used
     static final long    MOMO_RANK_FRESH_MS = 30 * 60_000L;   // a recorded change is used in the ranking / mood for this long (a full scan takes minutes)
     // market mood
@@ -176,7 +176,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // 15M EMA cross
     static final int     MOMO_EMA_FAST = 10;
     static final int     MOMO_EMA_SLOW = 20;
-    static final int     MOMO_CROSS_LOOKBACK = 8;             // EMA10/EMA20 cross within the last this-many closed 15M candles (8 = 2 hours)
+    static final int     MOMO_CROSS_LOOKBACK = 12;             // EMA10/EMA20 cross within the last this-many closed 15M candles (8 = 2 hours)
 
     // =========================================================================
     // Entry safety
