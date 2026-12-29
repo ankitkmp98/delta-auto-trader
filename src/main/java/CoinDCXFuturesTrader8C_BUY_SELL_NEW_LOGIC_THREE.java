@@ -29,6 +29,7 @@ import java.util.stream.Stream;
 //        and EMA10 is still on that side.
 //   3. MARKET MOOD: SHORT mood = at least MOOD_BREADTH_PERCENT of the scanned symbols are down on 4H AND on 24H, and BTC is down on 24H;
 //        LONG mood = the same upwards. SHORT mood -> LONG entries blocked, LONG mood -> SHORT entries blocked, otherwise both allowed.
+//        BTC 4H guard: BTC moved >= MOOD_BTC_4H_BLOCK_PERCENT against the trade over the last 4H -> entry blocked.
 //   EXIT (unchanged): fixed SL / TP (% of the actual average entry), break-even + profit lock and dynamic trailing per position,
 //        portfolio V2 (hard target, breakeven, trailing floor, max loss, close-all) - see the switches below.
 //   One open position per symbol, no automatic reversal, MAX_OPEN_POSITIONS respected.
@@ -48,7 +49,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // (reduced from 10 / 25)
     // =========================================================================
     static final double  FIXED_SL_PERCENT = 5.0;
-    static final double  FIXED_TP_PERCENT = 25.0;
+    static final double  FIXED_TP_PERCENT = 20.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
@@ -173,6 +174,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean MOOD_FILTER_ENABLED = true;
     static final double  MOOD_BREADTH_PERCENT = 60.0;         // share of symbols down (SHORT mood) / up (LONG mood) on 4H AND 24H
     static final String  MOOD_BTC_PAIR = "B-BTC_USDT";
+    static final double  MOOD_BTC_4H_BLOCK_PERCENT = 1.5;     // BTC 4H moved this % AGAINST the trade -> entry blocked (LONG: BTC 4H <= -1.5%, SHORT: >= +1.5%). 0 = off
     // 15M EMA cross
     static final int     MOMO_EMA_FAST = 10;
     static final int     MOMO_EMA_SLOW = 20;
@@ -2635,6 +2637,13 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         String[] d = new String[1];
         int mood = marketMood(nowMs, universe, d);
         if (mood != 0 && mood != dir) return "market mood " + d[0] + " - " + (dir > 0 ? "LONG" : "SHORT") + " blocked";
+        // BTC 4H guard: BTC is moving hard AGAINST the trade right now -> no entry in that direction
+        if (MOOD_BTC_4H_BLOCK_PERCENT > 0) {
+            double[] btc = momoFresh(nowMs).get(MOOD_BTC_PAIR);
+            double btc4h = btc == null ? Double.NaN : btc[2];
+            if (!Double.isNaN(btc4h) && dir * btc4h <= -MOOD_BTC_4H_BLOCK_PERCENT)
+                return String.format("BTC 4H %.2f%% against the trade (limit %.1f%%) - %s blocked", btc4h, MOOD_BTC_4H_BLOCK_PERCENT, dir > 0 ? "LONG" : "SHORT");
+        }
         return null;
     }
 
@@ -2781,7 +2790,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
                 + " | MOMO ENTRY: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
                 + "% minimum, top " + MOMO_TOP_N + " gainers / losers per timeframe -> 15M EMA" + MOMO_EMA_FAST + "/" + MOMO_EMA_SLOW + " cross in that direction (last " + MOMO_CROSS_LOOKBACK
-                + " closed 15M candles) | market mood filter=" + (MOOD_FILTER_ENABLED ? "ON (" + MOOD_BREADTH_PERCENT + "% breadth on 4H+24H + BTC 24H)" : "OFF") + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
+                + " closed 15M candles) | market mood filter=" + (MOOD_FILTER_ENABLED ? "ON (" + MOOD_BREADTH_PERCENT + "% breadth on 4H+24H + BTC 24H, BTC 4H guard " + MOOD_BTC_4H_BLOCK_PERCENT + "%)" : "OFF") + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
                 + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | leverage=" + LEVERAGE + "x | liquid list=" + USE_LIQUID_LIST
                 + " (" + COINS_TO_TRADE.length + " symbols) ===");
         System.out.println("=== Break-even + profit lock: " + (BREAKEVEN_ENABLED
@@ -2993,6 +3002,15 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         for (int i = 0; i < 30; i++) MOMO_SCAN.put("D" + i, new double[]{0, 0, -1, -3, t});
         MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, 0.5, 2, t});
         check("70% up + BTC up -> LONG mood, SHORT blocked", marketMood(t, 101, null) == 1 && moodProblem(-1, t, 101) != null);
+        MOMO_SCAN.clear();
+        for (int i = 0; i < 50; i++) MOMO_SCAN.put("U" + i, new double[]{0, 0, 1, 3, t});
+        for (int i = 0; i < 50; i++) MOMO_SCAN.put("D" + i, new double[]{0, 0, -1, -3, t});
+        MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, -(MOOD_BTC_4H_BLOCK_PERCENT + 0.5), 1, t});
+        check("BTC 4H falling hard -> LONG blocked, SHORT allowed", moodProblem(1, t, 101) != null && moodProblem(-1, t, 101) == null);
+        MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, MOOD_BTC_4H_BLOCK_PERCENT + 0.5, 1, t});
+        check("BTC 4H rising hard -> SHORT blocked, LONG allowed", moodProblem(-1, t, 101) != null && moodProblem(1, t, 101) == null);
+        MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, -(MOOD_BTC_4H_BLOCK_PERCENT - 0.5), 1, t});
+        check("BTC 4H small move -> both allowed", moodProblem(1, t, 101) == null && moodProblem(-1, t, 101) == null);
         MOMO_SCAN.clear();
 
         System.out.println("[Test] Order helpers");
