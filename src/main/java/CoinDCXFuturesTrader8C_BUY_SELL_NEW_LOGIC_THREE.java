@@ -174,11 +174,16 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean MOOD_FILTER_ENABLED = true;
     static final double  MOOD_BREADTH_PERCENT = 60.0;         // share of symbols down (SHORT mood) / up (LONG mood) on 4H AND 24H
     static final String  MOOD_BTC_PAIR = "B-BTC_USDT";
-    static final double  MOOD_BTC_4H_BLOCK_PERCENT = 1.5;     // BTC 4H moved this % AGAINST the trade -> entry blocked (LONG: BTC 4H <= -1.5%, SHORT: >= +1.5%). 0 = off
+    static final double  MOOD_BTC_4H_BLOCK_PERCENT = 0.0;     // e.g. 1.5 = BTC 4H moved 1.5% AGAINST the trade -> entry blocked. 0 = OFF (the 1H MACD filter covers this)
     // 15M EMA cross
     static final int     MOMO_EMA_FAST = 10;
     static final int     MOMO_EMA_SLOW = 20;
     static final int     MOMO_CROSS_LOOKBACK = 12;             // EMA10/EMA20 cross within the last this-many closed 15M candles (8 = 2 hours)
+    // trend-quality filter (backtest: profit about doubled 26 Nov-20 Dec and higher 21-28 Dec)
+    static final boolean MOMO_MACD_1H_FILTER_ENABLED = true;   // 1H MACD(12,26,9) histogram must point in the trade direction (LONG > 0, SHORT < 0)
+    static final double  MOMO_MACD_1H_MIN_PCT = 0.0;           // minimum histogram in the trade direction, % of price
+    static final boolean MOMO_ADX_15M_FILTER_ENABLED = true;   // 15M ADX(14) must be BELOW the max (trend not already exhausted)
+    static final double  MOMO_ADX_15M_MAX = 30.0;              // ADX at or above this = no entry
 
     // =========================================================================
     // Entry safety
@@ -206,7 +211,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final long CANDLE_RETRY_BACKOFF_MS = 2_000L;      // wait 2s, 4s between the retries
     static final long RATE_LIMIT_PAUSE_MS = 20_000L;         // after an HTTP 429 every public request waits this long (all requests share the limit)
 
-    static final int HIST_5M       = 400;    // 5M history kept per symbol (~33h: the 24H change needs 288 candles, the 15M EMA needs 180). ONE request, refreshed once per hour (incremental)
+    static final int HIST_5M       = 1200;   // 5M history kept per symbol (100h: the 1H MACD needs ~100 1H candles, 24H change 288, 15M EMA/ADX 180+). First load = 3 requests, then refreshed once per hour (incremental)
     static final int SCAN_FETCH_5M = 80;     // small request every minute for the newest 5M candles
 
     // =========================================================================
@@ -219,7 +224,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
     static final boolean LOG_TRADES_CSV = true;
     static final boolean LOG_NO_TRADE_DETAIL = true;   // log full detail for symbols that passed stage 1 but not stage 2
-    static final String  TRADE_LOG_FILE = "trade_log_v4.csv";
+    static final String  TRADE_LOG_FILE = "trade_log_v5.csv";   // v5 = extra analysis columns (entry snapshot + exit stats)
     static final String  PAPER_LOG_FILE = "paper_trade_log_v4.csv";
 
     private static final double LIMIT_ORDER_BUFFER_PCT = 0.0005;
@@ -238,6 +243,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         long lastTrailMs;
         boolean beDone;                 // break-even / profit-lock already handled for this trade (persisted)
         double qty;                     // absolute position quantity (persisted; used for the portfolio realized-PnL estimate)
+        String snap = "";               // entry-time analysis snapshot (CSV columns, persisted)
         // ---- runtime only (NOT persisted) ----
         long nextTrailTryMs;
         long lastStatusLogMs;
@@ -1185,7 +1191,10 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return null;
     }
 
+    static final Map<String, BookInfo> lastBook = new ConcurrentHashMap<>();   // last order book read before an order (trade-log only)
+
     private static String marketSafetyReason(String pair, boolean isLong) {
+        lastBook.remove(pair);
         if (!ENTRY_SPREAD_CHECK_ENABLED) return null;
         BookInfo b = null;
         try {
@@ -1198,6 +1207,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             System.out.println("  [BOOK] " + pair + " order book unavailable — spread check skipped");
             return null;
         }
+        lastBook.put(pair, b);                               // kept for the trade-log execution columns
         return bookReason(b, isLong, ENTRY_MAX_SPREAD_PCT, ENTRY_MIN_BOOK_NOTIONAL_USDT);
     }
 
@@ -1314,6 +1324,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         j.put("lastTrailMs", t.lastTrailMs);
         j.put("beDone", t.beDone);
         j.put("qty", t.qty);
+        j.put("snap", t.snap == null ? "" : t.snap);
         return j;
     }
 
@@ -1334,6 +1345,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         t.lastTrailMs = j.optLong("lastTrailMs", 0);
         t.beDone = j.optBoolean("beDone", false);
         t.qty = j.optDouble("qty", 0);
+        t.snap = j.optString("snap", "");
         return t;
     }
 
@@ -1548,6 +1560,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             // Immediate pre-order revalidation on FRESH candles + the latest price (stage 1 + stage 2, all AND rules).
             Revalidation rv = revalidateBeforeOrder(pair, isLong);
             double currentPrice = rv.price;
+            long signalMs = System.currentTimeMillis();
             if (rv.reason != null) {
                 System.out.println("SIGNAL CANCELLED - " + pair + " - " + rv.reason);
                 return false;
@@ -1652,6 +1665,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             trade.openedMs = System.currentTimeMillis();
             trade.ctx = ctx;
             trade.qty = filledQty > 0 ? filledQty : qty;
+            trade.snap = entrySnapshot(pair, isLong) + "," + execSnapshot(lastBook.get(pair), isLong, currentPrice, avgEntry, System.currentTimeMillis() - signalMs);
             tradeState.put(pair, trade);
             saveTradeState();
             active.add(pair);
@@ -1754,10 +1768,16 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             File f = new File(TRADE_LOG_FILE);
             boolean fresh = !f.exists();
             try (PrintWriter pw = new PrintWriter(new FileWriter(f, true))) {
-                if (fresh) pw.println("closed_utc,pair,direction,exit_approx,entry,initial_sl,final_sl,tp,last_price,held_min,mfe_r,mae_r,context");
-                pw.printf("%s,%s,%s,%s,%.8f,%.8f,%.8f,%.8f,%.8f,%d,%.2f,%.2f,\"%s\"%n",
+                if (fresh) pw.println("closed_utc,pair,direction,exit_approx,entry,initial_sl,final_sl,tp,last_price,held_min,mfe_r,mae_r,context,"
+                        + SNAP_HEADER + ",opened_utc,be_done,trail_active,mfe_pct,mae_pct,exit_pct,final_sl_pct");
+                double sg = t.isLong ? 1 : -1, e = t.entry > 0 ? t.entry : 1;
+                String snap = t.snap == null || t.snap.isEmpty() ? SNAP_EMPTY : t.snap;
+                pw.printf("%s,%s,%s,%s,%.8f,%.8f,%.8f,%.8f,%.8f,%d,%.2f,%.2f,\"%s\",%s,%s,%s,%s,%.2f,%.2f,%.2f,%.2f%n",
                         Instant.now(), pair, t.isLong ? "LONG" : "SHORT", exit, t.entry, t.initialSl, t.sl, t.tp,
-                        lastPx, heldMin, m[0], m[1], t.ctx);
+                        lastPx, heldMin, m[0], m[1], t.ctx, snap, t.openedMs > 0 ? Instant.ofEpochMilli(t.openedMs).toString() : "",
+                        t.beDone, t.trailActive,
+                        (t.isLong ? t.maxPrice - e : e - t.minPrice) / e * 100, (t.isLong ? e - t.minPrice : t.maxPrice - e) / e * 100,
+                        lastPx > 0 ? sg * (lastPx - e) / e * 100 : 0, sg * (t.sl - e) / e * 100);
             }
         } catch (Exception e) {
             System.err.println("trade log write failed: " + e.getMessage());
@@ -2526,6 +2546,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         String tfsHit = "";            // timeframes whose change passed the threshold in the trade direction
         double emaFast, emaSlow;       // 15M EMA10 / EMA20 of the last closed 15M candle
         long candleOpen;               // start of the 15M candle of the EMA cross = signal id (one entry per cross)
+        double macd1h = Double.NaN;    // 1H MACD histogram, % of price, signed: + = in the trade direction
+        double adx15 = Double.NaN;     // 15M ADX(14)
         String trigReason = "";
     }
 
@@ -2631,6 +2653,59 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return mood;
     }
 
+    // ---- entry-time snapshot for the trade log (coin + BTC rolling changes, signed so + = in the trade direction, market breadth) ----
+    static final String ENTRY_HEADER = "coin_ch15m,coin_ch1h,coin_ch4h,coin_ch24h,btc_ch15m,btc_ch1h,btc_ch4h,btc_ch24h,"
+            + "btc_ch15m_sgn,btc_ch1h_sgn,btc_ch4h_sgn,btc_ch24h_sgn,mood,breadth_up4h,breadth_dn4h,breadth_up24h,breadth_dn24h,scanned";
+    static final String EXEC_HEADER = "spread_pct,bid_depth_usdt,ask_depth_usdt,book_imbalance,signal_price,fill_price,slippage_pct,fill_sec";
+    static final String SNAP_HEADER = ENTRY_HEADER + "," + EXEC_HEADER;
+    static final String SNAP_EMPTY = commas(SNAP_HEADER.split(",").length - 1);
+    static final String ENTRY_EMPTY = commas(ENTRY_HEADER.split(",").length - 1);
+
+    // execution quality at entry: order book (read just before the order), signal price vs actual fill.
+    // slippage_pct > 0 = filled WORSE than the signal price (LONG higher / SHORT lower). book_imbalance = (bid-ask)/(bid+ask) depth.
+    static String execSnapshot(BookInfo b, boolean isLong, double signalPx, double fillPx, long fillMs) {
+        StringBuilder sb = new StringBuilder();
+        if (b != null) {
+            double mid = (b.bid + b.ask) / 2.0, dep = b.bidNotional + b.askNotional;
+            sb.append(mid > 0 ? String.format(Locale.ROOT, "%.4f", (b.ask - b.bid) / mid * 100.0) : "").append(',')
+              .append(fmt2(b.bidNotional)).append(',').append(fmt2(b.askNotional)).append(',')
+              .append(fmt2(dep > 0 ? (b.bidNotional - b.askNotional) / dep : Double.NaN)).append(',');
+        } else sb.append(",,,,");
+        double slip = signalPx > 0 && fillPx > 0 ? (isLong ? 1 : -1) * (fillPx - signalPx) / signalPx * 100.0 : Double.NaN;
+        sb.append(signalPx > 0 ? BigDecimal.valueOf(signalPx).toPlainString() : "").append(',')
+          .append(fillPx > 0 ? BigDecimal.valueOf(fillPx).toPlainString() : "").append(',')
+          .append(Double.isNaN(slip) ? "" : String.format(Locale.ROOT, "%.4f", slip)).append(',')
+          .append(String.format(Locale.ROOT, "%.1f", fillMs / 1000.0));
+        return sb.toString();
+    }
+    static String entrySnapshot(String pair, boolean isLong) {
+        try {
+            long now = System.currentTimeMillis();
+            Map<String, double[]> fresh = momoFresh(now);
+            double[] c = fresh.get(pair), b = fresh.get(MOOD_BTC_PAIR);
+            double sg = isLong ? 1 : -1;
+            int n4 = 0, up4 = 0, dn4 = 0, n24 = 0, up24 = 0, dn24 = 0;
+            for (double[] v : fresh.values()) {
+                if (!Double.isNaN(v[2])) { n4++; if (v[2] > 0) up4++; else if (v[2] < 0) dn4++; }
+                if (!Double.isNaN(v[3])) { n24++; if (v[3] > 0) up24++; else if (v[3] < 0) dn24++; }
+            }
+            int mood = marketMood(now, COINS_TO_TRADE.length, null);
+            StringBuilder sb = new StringBuilder();
+            for (int k = 0; k < 4; k++) sb.append(fmt2(c == null ? Double.NaN : c[k])).append(',');
+            for (int k = 0; k < 4; k++) sb.append(fmt2(b == null ? Double.NaN : b[k])).append(',');
+            for (int k = 0; k < 4; k++) sb.append(fmt2(b == null ? Double.NaN : sg * b[k])).append(',');
+            sb.append(mood > 0 ? "LONG" : mood < 0 ? "SHORT" : "NEUTRAL").append(',')
+              .append(fmt2(n4 > 0 ? 100.0 * up4 / n4 : Double.NaN)).append(',').append(fmt2(n4 > 0 ? 100.0 * dn4 / n4 : Double.NaN)).append(',')
+              .append(fmt2(n24 > 0 ? 100.0 * up24 / n24 : Double.NaN)).append(',').append(fmt2(n24 > 0 ? 100.0 * dn24 / n24 : Double.NaN)).append(',')
+              .append(fresh.size());
+            return sb.toString();
+        } catch (Exception e) {
+            return ENTRY_EMPTY;
+        }
+    }
+    static String commas(int n) { StringBuilder b = new StringBuilder(); for (int i = 0; i < n; i++) b.append(','); return b.toString(); }
+    static String fmt2(double v) { return Double.isNaN(v) ? "" : String.format(Locale.ROOT, "%.2f", v); }
+
     // null = the trade direction is allowed by the market mood
     static String moodProblem(int dir, long nowMs, int universe) {
         if (!MOOD_FILTER_ENABLED) return null;
@@ -2667,6 +2742,39 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return -1;
     }
 
+    // 1H MACD(12,26,9) histogram of the last CLOSED 1H candle as % of price, signed (+ = in direction dir). NaN = not enough history.
+    static double macdHist1h(Series5 s, long nowMs, int dir) {
+        long cur1h = alignedStart(nowMs, HOUR_MS, HTF_ALIGN_OFFSET_MS);
+        Bars b = aggComplete(s, HOUR_MS, cur1h);
+        if (b.n < 60 || b.t[b.n - 1] != cur1h - HOUR_MS) return Double.NaN;
+        double kf = 2.0 / 13, ks = 2.0 / 27, kg = 2.0 / 10, ef = b.c[0], es = b.c[0], sig = 0;
+        for (int i = 0; i < b.n; i++) {
+            ef = b.c[i] * kf + ef * (1 - kf); es = b.c[i] * ks + es * (1 - ks);
+            double m = ef - es;
+            sig = i == 0 ? m : m * kg + sig * (1 - kg);
+            if (i == b.n - 1) return dir * (m - sig) / b.c[i] * 100.0;
+        }
+        return Double.NaN;
+    }
+
+    // 15M ADX(14) (Wilder) of the last CLOSED 15M candle. NaN = not enough history.
+    static double adx15m(Series5 s, long nowMs) {
+        long cur15 = alignedStart(nowMs, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS);
+        Bars b = aggComplete(s, FIFTEEN_MIN_MS, cur15);
+        if (b.n < 60 || b.t[b.n - 1] != cur15 - FIFTEEN_MIN_MS) return Double.NaN;
+        double a = 1.0 / 14, atr = b.h[0] - b.l[0], p = 0, m = 0, adx = 0;
+        for (int i = 1; i < b.n; i++) {
+            double tr = Math.max(b.h[i] - b.l[i], Math.max(Math.abs(b.h[i] - b.c[i - 1]), Math.abs(b.l[i] - b.c[i - 1])));
+            double up = b.h[i] - b.h[i - 1], dn = b.l[i - 1] - b.l[i];
+            double pdm = up > dn && up > 0 ? up : 0, mdm = dn > up && dn > 0 ? dn : 0;
+            atr = tr * a + atr * (1 - a); p = pdm * a + p * (1 - a); m = mdm * a + m * (1 - a);
+            double pdi = atr > 0 ? 100 * p / atr : 0, mdi = atr > 0 ? 100 * m / atr : 0;
+            double dx = pdi + mdi > 0 ? 100 * Math.abs(pdi - mdi) / (pdi + mdi) : 0;
+            adx = dx * a + adx * (1 - a);
+        }
+        return adx;
+    }
+
     static Eval fail(Eval r, String code, String reason) {
         if (r == null) return null;
         r.signal = "NO TRADE"; r.code = code; r.reason = reason;
@@ -2694,9 +2802,21 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         long crossAt = momoEmaCross(s, nowMs, dir, r);
         if (crossAt < 0) { fail(r, "momo_15mEma", side + " momentum (" + r.tfsHit + ") but " + r.trigReason); return 0; }
 
+        // trend-quality filter: 1H MACD histogram in the trade direction + 15M ADX not exhausted
+        r.macd1h = macdHist1h(s, nowMs, dir);
+        r.adx15 = adx15m(s, nowMs);
+        if (MOMO_MACD_1H_FILTER_ENABLED) {
+            if (Double.isNaN(r.macd1h)) { fail(r, "momo_1hMacdNoData", side + " setup but not enough 1H history for MACD"); return 0; }
+            if (!(r.macd1h > MOMO_MACD_1H_MIN_PCT)) { fail(r, "momo_1hMacd", String.format("%s setup but 1H MACD histogram %.3f%% is not in the trade direction", side, r.macd1h)); return 0; }
+        }
+        if (MOMO_ADX_15M_FILTER_ENABLED) {
+            if (Double.isNaN(r.adx15)) { fail(r, "momo_adxNoData", side + " setup but not enough 15M history for ADX"); return 0; }
+            if (!(r.adx15 < MOMO_ADX_15M_MAX)) { fail(r, "momo_adx", String.format("%s setup but 15M ADX %.1f >= %.1f (trend already extended)", side, r.adx15, MOMO_ADX_15M_MAX)); return 0; }
+        }
+
         r.candleOpen = crossAt;
-        r.trigReason = String.format("%s: %s [%s] | 15M EMA%d %.6f %s EMA%d %.6f, cross at %s",
-                side, chs, r.tfsHit, MOMO_EMA_FAST, r.emaFast, dir > 0 ? ">" : "<", MOMO_EMA_SLOW, r.emaSlow, fmtTime(crossAt));
+        r.trigReason = String.format("%s: %s [%s] | 15M EMA%d %.6f %s EMA%d %.6f, cross at %s | 1H MACD %.3f%% | 15M ADX %.1f",
+                side, chs, r.tfsHit, MOMO_EMA_FAST, r.emaFast, dir > 0 ? ">" : "<", MOMO_EMA_SLOW, r.emaSlow, fmtTime(crossAt), r.macd1h, r.adx15);
         r.code = "momo_setup";
         r.reason = r.trigReason;
         r.dir = dir;
@@ -2739,7 +2859,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     static String ctxOf(Eval ev) {
-        return String.format("MOMO %s | %s | 15M EMA%d/%d cross", ev.signal, ev.tfsHit, MOMO_EMA_FAST, MOMO_EMA_SLOW).replace("\"", "'");
+        return String.format(Locale.ROOT, "MOMO %s | %s | 15M EMA%d/%d cross | MACD1H %.3f | ADX15 %.1f", ev.signal, ev.tfsHit, MOMO_EMA_FAST, MOMO_EMA_SLOW, ev.macd1h, ev.adx15).replace("\"", "'");
     }
 
     // =========================================================================
@@ -2790,7 +2910,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
                 + " | MOMO ENTRY: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
                 + "% minimum, top " + MOMO_TOP_N + " gainers / losers per timeframe -> 15M EMA" + MOMO_EMA_FAST + "/" + MOMO_EMA_SLOW + " cross in that direction (last " + MOMO_CROSS_LOOKBACK
-                + " closed 15M candles) | market mood filter=" + (MOOD_FILTER_ENABLED ? "ON (" + MOOD_BREADTH_PERCENT + "% breadth on 4H+24H + BTC 24H, BTC 4H guard " + MOOD_BTC_4H_BLOCK_PERCENT + "%)" : "OFF") + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
+                + " closed 15M candles) | 1H MACD filter=" + MOMO_MACD_1H_FILTER_ENABLED + " | 15M ADX<" + MOMO_ADX_15M_MAX + " filter=" + MOMO_ADX_15M_FILTER_ENABLED + " | market mood filter=" + (MOOD_FILTER_ENABLED ? "ON (" + MOOD_BREADTH_PERCENT + "% breadth on 4H+24H + BTC 24H, BTC 4H guard " + MOOD_BTC_4H_BLOCK_PERCENT + "%)" : "OFF") + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
                 + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | leverage=" + LEVERAGE + "x | liquid list=" + USE_LIQUID_LIST
                 + " (" + COINS_TO_TRADE.length + " symbols) ===");
         System.out.println("=== Break-even + profit lock: " + (BREAKEVEN_ENABLED
@@ -2915,7 +3035,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         double p = 100;
         for (int i = 0; i < n; i++) {
             s.t[i] = lastStart - (long) (n - 1 - i) * FIVE_MIN_MS;
-            double drift = i >= n - moveBars ? dir * move / moveBars : -dir * 0.01;
+            double drift = i >= n - moveBars ? dir * move / moveBars : -dir * 0.01 + 0.25 * Math.sin(i * 0.37);   // choppy history (low ADX), then the move
             double o = p, c = p * (1 + drift / 100.0);
             s.o[i] = o; s.c[i] = c; s.h[i] = Math.max(o, c) * 1.0008; s.l[i] = Math.min(o, c) * 0.9992; s.v[i] = 1_000_000;
             p = c;
@@ -2973,6 +3093,16 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         Eval fu = evaluateFull(up, up.c[up.n - 1], 1000L, now);
         check("live checks pass -> BUY signal", "BUY".equals(fu.signal));
         check("signal id = start of the 15M cross candle", fu.candleOpen > 0 && fu.candleOpen % FIFTEEN_MIN_MS == 0);
+        check("1H MACD + 15M ADX computed and recorded on the signal", fu.macd1h > MOMO_MACD_1H_MIN_PCT && fu.adx15 < MOMO_ADX_15M_MAX);
+        Series5 trend = momoMarket(1, 3.0, 12, last);
+        for (int i = 1; i < trend.n; i++) { double c = trend.c[i - 1] * 1.002; trend.o[i] = trend.c[i - 1]; trend.c[i] = c; trend.h[i] = c * 1.0005; trend.l[i] = trend.o[i] * 0.9995; }
+        check("steady one-way trend -> high 15M ADX", adx15m(trend, now) > MOMO_ADX_15M_MAX);
+        check("1H MACD sign follows the direction", macdHist1h(trend, now, 1) > 0 && macdHist1h(trend, now, -1) < 0);
+        check("not enough history -> MACD / ADX NaN", Double.isNaN(macdHist1h(trimSeries(up, 100), now, 1)) && Double.isNaN(adx15m(trimSeries(up, 100), now)));
+        if (MOMO_ADX_15M_FILTER_ENABLED) {
+            Eval et = evaluateStage1(trend, trend.c[trend.n - 1], now);
+            check("ADX filter rejects an exhausted trend (or no fresh cross)", et.dir == 0);
+        }
         check("stale price -> no entry", !"BUY".equals(evaluateFull(up, up.c[up.n - 1], ENTRY_MAX_PRICE_AGE_MS + 1000L, now).signal));
 
         System.out.println("[Test] Top movers (top N per timeframe, OR)");
@@ -3006,11 +3136,26 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         for (int i = 0; i < 50; i++) MOMO_SCAN.put("U" + i, new double[]{0, 0, 1, 3, t});
         for (int i = 0; i < 50; i++) MOMO_SCAN.put("D" + i, new double[]{0, 0, -1, -3, t});
         MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, -(MOOD_BTC_4H_BLOCK_PERCENT + 0.5), 1, t});
-        check("BTC 4H falling hard -> LONG blocked, SHORT allowed", moodProblem(1, t, 101) != null && moodProblem(-1, t, 101) == null);
+        boolean g = MOOD_BTC_4H_BLOCK_PERCENT > 0;
+        check("BTC 4H falling hard -> LONG blocked only if the guard is on", (moodProblem(1, t, 101) != null) == g && moodProblem(-1, t, 101) == null);
         MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, MOOD_BTC_4H_BLOCK_PERCENT + 0.5, 1, t});
-        check("BTC 4H rising hard -> SHORT blocked, LONG allowed", moodProblem(-1, t, 101) != null && moodProblem(1, t, 101) == null);
+        check("BTC 4H rising hard -> SHORT blocked only if the guard is on", (moodProblem(-1, t, 101) != null) == g && moodProblem(1, t, 101) == null);
         MOMO_SCAN.put(MOOD_BTC_PAIR, new double[]{0, 0, -(MOOD_BTC_4H_BLOCK_PERCENT - 0.5), 1, t});
         check("BTC 4H small move -> both allowed", moodProblem(1, t, 101) == null && moodProblem(-1, t, 101) == null);
+        MOMO_SCAN.put("U0", new double[]{0.5, 1.5, 2.5, 3.5, t});
+        String snapL = entrySnapshot("U0", true), snapS = entrySnapshot("U0", false);
+        check("trade-log snapshot has every column", snapL.split(",", -1).length == ENTRY_HEADER.split(",").length && snapL.startsWith("0.50,1.50,2.50,3.50,"));
+        check("snapshot BTC change signed by the trade direction", snapL.split(",", -1)[10].equals(fmt2(-(MOOD_BTC_4H_BLOCK_PERCENT - 0.5))) && snapS.split(",", -1)[10].equals(fmt2(MOOD_BTC_4H_BLOCK_PERCENT - 0.5)));
+        check("snapshot without data keeps the column count", entrySnapshot("NONE", true).split(",", -1).length == ENTRY_HEADER.split(",").length);
+        BookInfo bk = new BookInfo(); bk.bid = 99.9; bk.ask = 100.1; bk.bidNotional = 3000; bk.askNotional = 1000;
+        String ex = execSnapshot(bk, true, 100.0, 100.2, 2500);
+        String[] exs = ex.split(",", -1);
+        check("exec snapshot: column count, spread, imbalance, LONG slippage worse = +", exs.length == EXEC_HEADER.split(",").length
+                && Math.abs(Double.parseDouble(exs[0]) - 0.2) < 1e-6 && exs[3].equals("0.50") && exs[6].equals("0.2000") && exs[7].equals("2.5"));
+        check("exec snapshot: SHORT filled lower = worse = +, no book keeps columns", execSnapshot(null, false, 100.0, 99.8, 0).split(",", -1)[6].equals("0.2000")
+                && execSnapshot(null, false, 100.0, 99.8, 0).split(",", -1).length == EXEC_HEADER.split(",").length);
+        check("full snapshot header = entry + exec, empty row matches", (ENTRY_EMPTY + "," + commas(EXEC_HEADER.split(",").length - 1)).split(",", -1).length == SNAP_HEADER.split(",").length
+                && SNAP_EMPTY.split(",", -1).length == SNAP_HEADER.split(",").length);
         MOMO_SCAN.clear();
 
         System.out.println("[Test] Order helpers");
