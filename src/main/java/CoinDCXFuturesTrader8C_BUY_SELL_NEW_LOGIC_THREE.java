@@ -231,7 +231,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean BLK_B2_ON = true,  BLK_B2_REQUIRED = false;
     static final boolean BLK_B3_ON = true,  BLK_B3_REQUIRED = false;
     static final boolean BLK_B4_ON = true,  BLK_B4_REQUIRED = false;
-    static final boolean BLK_B5_ON = true,  BLK_B5_REQUIRED = false;
+    static final boolean BLK_B5_ON = false,  BLK_B5_REQUIRED = false;
     static final boolean BLK_B6_ON = true,  BLK_B6_REQUIRED = false;
     static final boolean BLK_B7_ON = true,  BLK_B7_REQUIRED = false;
     static final boolean BLK_B8_ON = true,  BLK_B8_REQUIRED = false;
@@ -240,7 +240,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final int     BLK_TOP_N = 50;
     static final double  BLK_VOL_RATIO = 1.2;
     static final int     BLK_CROSS_LOOKBACK = 12;
-    static final long    BLK_ENTRY_WINDOW_MS = 10 * 60_000L;   // after the 15M close
+    static final long    BLK_ENTRY_WINDOW_MS = 14 * 60_000L;   // after the 15M close
     static final double  BLK_MAX_ENTRY_DEV_PCT = 0.50;         // live price at most this % worse than the 15M close
 
     // =========================================================================
