@@ -249,9 +249,9 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   A full side only blocks new entries of THAT side. Counts come from the exchange (LIVE) or the paper trades (PAPER).
     // =========================================================================
     static final boolean POSITION_LIMIT_ENABLED = true;
-    static final int     MAX_TOTAL_POSITIONS = 10;
-    static final int     MAX_LONG_POSITIONS  = 6;
-    static final int     MAX_SHORT_POSITIONS = 4;
+    static final int     MAX_TOTAL_POSITIONS = 20;
+    static final int     MAX_LONG_POSITIONS  = 10;
+    static final int     MAX_SHORT_POSITIONS = 10;
     static final boolean SWING_ENABLED = false;           // replaced by BLOCK_ENABLED below
     static final double  SWING_ADX_MIN = 20.0;
     static final int     SWING_ST_PERIOD = 10;
