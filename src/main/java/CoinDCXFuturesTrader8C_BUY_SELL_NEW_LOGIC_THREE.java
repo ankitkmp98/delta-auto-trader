@@ -54,26 +54,26 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     // Execution mode  (false = PAPER. Switch to true only after paper results are good)
     // =========================================================================
-    static final boolean LIVE_TRADING_ENABLED = true;  // MOMO V3 is NEW: paper-test first, switch to true only after the paper results look right
+    static final boolean LIVE_TRADING_ENABLED = false; // BLOCK SCORE entry is NEW: paper-test first, switch to true only after the paper results look right
 
     // =========================================================================
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 5.0;    // SWING exit (6M backtest: SL 5 / TP 9 / BE 3->1 / trail 5/1)
-    static final double  FIXED_TP_PERCENT = 9.0;   // SWING exit
+    static final double  FIXED_SL_PERCENT = 9.0;    // BLOCK exit (6M backtest best: SL 9 / TP 7 fixed)
+    static final double  FIXED_TP_PERCENT = 7.0;    // BLOCK exit
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
-    static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
+    static final boolean BREAKEVEN_ENABLED = false;          // MASTER SWITCH: false = break-even / profit-lock OFF
     static final double  BREAKEVEN_TRIGGER_PERCENT = 3.0;     // favourable move (% of entry) that activates break-even
     static final double  PROFIT_LOCK_PERCENT       = 1.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
-    static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
+    static final boolean TRAILING_ENABLED = false;           // MASTER SWITCH: false = fixed SL/TP only, no trailing
     static final double  TRAIL_ACTIVATION_PERCENT = 5.0;     // trailing starts after price moves this % in profit
     static final double  TRAIL_STEP_PERCENT       = 1.0;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 1_000L; // how often open positions are checked for trailing
@@ -91,8 +91,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //     e.g. locked margin INR 5000: 3% = INR 150, 4% = 200, 5% = 250  -> the targets scale automatically as positions open/close
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
-    static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = false;    // hard target: close ALL when NET portfolio profit >= target
-    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 10.0;     // 3.0 / 4.0 / 5.0 ...
+    static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = true;    // hard target: close ALL when NET portfolio profit >= target
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 20.0;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
@@ -151,7 +151,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Capital configuration (unchanged except leverage)
     // =========================================================================
     private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 6;        // was 6
+    private static final int    LEVERAGE     = 6;        // SL 9% x 3 = 27% of margin per stop
     static final double  USDT_INR_RATE       = 106.0;
 
     // =========================================================================
@@ -208,7 +208,51 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   1H pullback-reclaim: low <= EMA21, close > EMA9, bullish candle   (SHORT: high >= EMA21, close < EMA9, bearish)
     //   live price at most SWING_MAX_ENTRY_DEV_PCT worse than that 1H close. One entry per 1H candle.
     // =========================================================================
-    static final boolean SWING_ENABLED = true;
+    // =========================================================================
+    // BLOCK SCORE ENTRY  (BLOCK_ENABLED = true replaces SWING / MOMO v2 / V3)
+    //   evaluated on the last COMPLETED 15M candle, entry only in the first BLK_ENTRY_WINDOW_MS after it closed
+    //   DIRECTION (mandatory): 4H EMA50 > EMA200 AND Supertrend(10,3) green = LONG, mirror = SHORT, else no trade
+    //   CONFIRMATION BLOCKS (each ON/OFF; entry when >= BLK_MIN_SCORE of the ENABLED blocks pass, *_REQUIRED = must pass):
+    //     B1 1H trend      : 1H EMA9/21 + 1H Supertrend in the direction
+    //     B2 1H ADX        : 1H ADX(14) > BLK_ADX_MIN
+    //     B3 1H pullback   : last closed 1H candle low <= EMA21 and close beyond EMA9, candle in the direction
+    //     B4 15M pullback  : 15M EMA10 vs EMA20 in the direction, candle touched EMA10 and closed beyond it, candle in the direction
+    //     B5 top mover     : last completed 1H change in the top BLK_TOP_N gainers (LONG) / losers (SHORT), >= V3_MIN_1H_CHANGE %
+    //     B6 15M EMA cross : 15M EMA10/20 crossed in the direction within the last 12 closed 15M candles, still on that side
+    //     B7 1H MACD       : 1H MACD(12,26,9) histogram in the direction
+    //     B8 RSI skip      : 15M RSI(14) < 70 for LONG / > 30 for SHORT
+    //     B9 volume        : last closed 15M volume >= BLK_VOL_RATIO x average of the previous 20
+    //   6M backtest (Jul-Dec 2026): all 9 blocks, score >= 7, SL 9 / TP 7 fixed = best (+INR 29k / 1000 notional per trade).
+    //   B5 top mover only counts as ONE point (making it REQUIRED was the worst variant in the backtest).
+    // =========================================================================
+    static final boolean BLOCK_ENABLED = true;
+    static final int     BLK_MIN_SCORE = 7;
+    static final boolean BLK_B1_ON = true,  BLK_B1_REQUIRED = false;
+    static final boolean BLK_B2_ON = true,  BLK_B2_REQUIRED = false;
+    static final boolean BLK_B3_ON = true,  BLK_B3_REQUIRED = false;
+    static final boolean BLK_B4_ON = true,  BLK_B4_REQUIRED = false;
+    static final boolean BLK_B5_ON = true,  BLK_B5_REQUIRED = false;
+    static final boolean BLK_B6_ON = true,  BLK_B6_REQUIRED = false;
+    static final boolean BLK_B7_ON = true,  BLK_B7_REQUIRED = false;
+    static final boolean BLK_B8_ON = true,  BLK_B8_REQUIRED = false;
+    static final boolean BLK_B9_ON = true,  BLK_B9_REQUIRED = false;
+    static final double  BLK_ADX_MIN = 20.0;
+    static final int     BLK_TOP_N = 50;
+    static final double  BLK_VOL_RATIO = 1.2;
+    static final int     BLK_CROSS_LOOKBACK = 12;
+    static final long    BLK_ENTRY_WINDOW_MS = 10 * 60_000L;   // after the 15M close
+    static final double  BLK_MAX_ENTRY_DEV_PCT = 0.50;         // live price at most this % worse than the 15M close
+
+    // =========================================================================
+    // POSITION LIMIT with LONG / SHORT split  (false = only MAX_OPEN_POSITIONS applies, as before)
+    //   true: never more than MAX_TOTAL_POSITIONS open, of them at most MAX_LONG_POSITIONS LONG and MAX_SHORT_POSITIONS SHORT.
+    //   A full side only blocks new entries of THAT side. Counts come from the exchange (LIVE) or the paper trades (PAPER).
+    // =========================================================================
+    static final boolean POSITION_LIMIT_ENABLED = true;
+    static final int     MAX_TOTAL_POSITIONS = 10;
+    static final int     MAX_LONG_POSITIONS  = 6;
+    static final int     MAX_SHORT_POSITIONS = 4;
+    static final boolean SWING_ENABLED = false;           // replaced by BLOCK_ENABLED below
     static final double  SWING_ADX_MIN = 20.0;
     static final int     SWING_ST_PERIOD = 10;
     static final double  SWING_ST_MULT = 3.0;
@@ -1630,7 +1674,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             }
             double qty = q.qty;
 
-            System.out.println("\n==== " + pair + " — " + (isLong ? "LONG" : "SHORT") + (SWING_ENABLED ? " (SWING: 4H bias + 1H pullback/reclaim)" : MOMO_V3_ENABLED ? " (MOMO V3)" : " (MOMO: 15M/1H/4H/24H momentum + 15M EMA10/20 cross)") + " ====");
+            System.out.println("\n==== " + pair + " — " + (isLong ? "LONG" : "SHORT") + (BLOCK_ENABLED ? " (BLOCK SCORE: 4H bias + confirmation blocks)" : SWING_ENABLED ? " (SWING: 4H bias + 1H pullback/reclaim)" : MOMO_V3_ENABLED ? " (MOMO V3)" : " (MOMO: 15M/1H/4H/24H momentum + 15M EMA10/20 cross)") + " ====");
             System.out.printf("  Price=%.6f preSL=%.6f preTP=%.6f | Qty=%.6f Lev=%dx%n", currentPrice, pre.sl, pre.tp, qty, LEVERAGE);
 
             String side = isLong ? "buy" : "sell";
@@ -3086,6 +3130,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Pre-order revalidation: the full decision again with the live price + top-movers rank + market mood + market check
     // =========================================================================
     private static Revalidation revalidateBeforeOrder(String pair, boolean isLong) {
+        if (BLOCK_ENABLED) return revalidateBlk(pair, isLong);
         if (SWING_ENABLED) return revalidateSwing(pair, isLong);
         if (MOMO_V3_ENABLED) return revalidateV3(pair, isLong);
         Revalidation rv = new Revalidation();
@@ -3184,6 +3229,153 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return r;
     }
 
+    // ---------------- BLOCK SCORE entry ----------------
+    static double[] blkRsi(double[] c, int p) { int n = c.length; double[] u = new double[n], d = new double[n];
+        for (int i = 1; i < n; i++) { double x = c[i] - c[i - 1]; if (x > 0) u[i] = x; else d[i] = -x; }
+        double[] U = swRma(u, p), D = swRma(d, p), r = new double[n];
+        for (int i = 0; i < n; i++) r[i] = D[i] == 0 ? 100 : 100 - 100 / (1 + U[i] / D[i]); return r; }
+    static double[] blkEma(double[] x, int p) { double[] e = new double[x.length]; if (x.length == 0) return e; double k = 2.0 / (p + 1); e[0] = x[0];
+        for (int i = 1; i < x.length; i++) e[i] = x[i] * k + e[i - 1] * (1 - k); return e; }
+
+    // top mover rank of the last completed 1H change (uses the V3 scanner table V3_SCAN), +1 / -1 / 0
+    static int blkTopMover(String pair, long nowMs) {
+        double[] me = V3_SCAN.get(pair);
+        long hs = alignedStart(nowMs, HOUR_MS, HTF_ALIGN_OFFSET_MS) - HOUR_MS;
+        if (me == null || (long) me[1] != hs) return 0;
+        int up = 1, dn = 1, cnt = 0;
+        for (double[] v : V3_SCAN.values()) { if ((long) v[1] != hs) continue; cnt++; if (v[0] > me[0]) up++; if (v[0] < me[0]) dn++; }
+        if (cnt < Math.ceil(COINS_TO_TRADE.length * MOMO_MIN_SCANNED_FRACTION)) return 0;   // ranking still warming up this hour
+        if (me[0] >= V3_MIN_1H_CHANGE && up <= BLK_TOP_N) return 1;
+        if (me[0] <= -V3_MIN_1H_CHANGE && dn <= BLK_TOP_N) return -1;
+        return 0;
+    }
+
+    static Eval blkEvaluate(String pair, Series5 s5, Series5 s1h, double price, long priceAgeMs, long nowMs) {
+        Eval r = new Eval(); r.price = price;
+        if (!(price > 0) || Double.isInfinite(price)) return fail(r, "noPrice", "no valid price");
+        String bad = validate5m(s5, nowMs);
+        if (bad != null) return fail(r, "5m_" + bad.substring(0, bad.indexOf(':')), bad);
+        if (s1h == null || s1h.n == 0) return fail(r, "blk_no1h", "no 1H history");
+        long cur15 = alignedStart(nowMs, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS);
+        if (nowMs - cur15 > BLK_ENTRY_WINDOW_MS) return fail(r, "blk_window", "outside the entry window after the 15M close");
+        // ---- direction: 4H bias ----
+        long cur4 = alignedStart(nowMs, FOUR_HOUR_MS, HTF_ALIGN_OFFSET_MS);
+        Bars b4 = aggComplete(s1h, HOUR_MS, FOUR_HOUR_MS, cur4);
+        if (b4.n < 200 || b4.t[b4.n - 1] != cur4 - FOUR_HOUR_MS) return fail(r, "blk_4hHistory", "not enough completed 4H candles (" + b4.n + ")");
+        double[] h4 = Arrays.copyOf(b4.h, b4.n), l4 = Arrays.copyOf(b4.l, b4.n), c4 = Arrays.copyOf(b4.c, b4.n);
+        int K = b4.n - 1;
+        double e50 = blkEma(c4, 50)[K], e200 = blkEma(c4, 200)[K]; int st4 = swSupertrend(h4, l4, c4, 10, 3.0)[K];
+        int dir = (e50 > e200 && st4 > 0) ? 1 : (e50 < e200 && st4 < 0) ? -1 : 0;
+        if (dir == 0) return fail(r, "blk_4hBias", "4H EMA50/200 and Supertrend disagree - no direction");
+        String side = dir > 0 ? "LONG" : "SHORT";
+        // ---- 1H ----
+        long cur1 = alignedStart(nowMs, HOUR_MS, HTF_ALIGN_OFFSET_MS);
+        Bars b1 = aggComplete(s1h, HOUR_MS, HOUR_MS, cur1);
+        if (b1.n < 200 || b1.t[b1.n - 1] != cur1 - HOUR_MS) return fail(r, "blk_1hHistory", "last completed 1H candle missing (" + b1.n + ")");
+        int L1 = b1.n - 1;
+        double[] h1 = Arrays.copyOf(b1.h, b1.n), l1 = Arrays.copyOf(b1.l, b1.n), c1 = Arrays.copyOf(b1.c, b1.n);
+        double e9 = blkEma(c1, 9)[L1], e21 = blkEma(c1, 21)[L1]; int st1 = swSupertrend(h1, l1, c1, 10, 3.0)[L1];
+        double adx = swAdx(h1, l1, c1, 14)[L1];
+        double[] m12 = blkEma(c1, 12), m26 = blkEma(c1, 26), md = new double[c1.length];
+        for (int i = 0; i < c1.length; i++) md[i] = m12[i] - m26[i];
+        double hist = md[L1] - blkEma(md, 9)[L1];
+        // ---- 15M (built from the 5M series) ----
+        Bars b = aggComplete(s5, FIFTEEN_MIN_MS, cur15);
+        if (b.n < 60 || b.t[b.n - 1] != cur15 - FIFTEEN_MIN_MS) return fail(r, "blk_15mHistory", "last completed 15M candle missing (" + b.n + ")");
+        int L = b.n - 1;
+        double[] c15 = Arrays.copyOf(b.c, b.n);
+        double[] e10 = blkEma(c15, 10), e20 = blkEma(c15, 20); double rsi = blkRsi(c15, 14)[L];
+        double o = b.o[L], hi = b.h[L], lo = b.l[L], cl = b.c[L];
+        // 15M volumes from the 5M candles
+        double[] v15 = new double[b.n]; boolean volOk = true;
+        for (int k = 0; k < b.n; k++) { double sum = 0; int cnt = 0;
+            for (int i = 0; i < s5.n; i++) if (s5.t[i] >= b.t[k] && s5.t[i] < b.t[k] + FIFTEEN_MIN_MS) { if (s5.v[i] < 0) { volOk = false; } sum += s5.v[i]; cnt++; }
+            v15[k] = cnt == 3 ? sum : Double.NaN; }
+        double vavg = 0; int vc = 0; for (int k = Math.max(0, L - 20); k < L; k++) if (!Double.isNaN(v15[k])) { vavg += v15[k]; vc++; }
+        vavg = vc > 0 ? vavg / vc : Double.NaN;
+        int lastCross = -999;
+        for (int i = 1; i <= L; i++) { int a = (int) Math.signum(e10[i] - e20[i]), p = (int) Math.signum(e10[i - 1] - e20[i - 1]); if (a != p && a != 0) lastCross = i; }
+        boolean sideOk = dir > 0 ? e10[L] > e20[L] : e10[L] < e20[L];
+        boolean[] on = {BLK_B1_ON, BLK_B2_ON, BLK_B3_ON, BLK_B4_ON, BLK_B5_ON, BLK_B6_ON, BLK_B7_ON, BLK_B8_ON, BLK_B9_ON};
+        boolean[] req = {BLK_B1_REQUIRED, BLK_B2_REQUIRED, BLK_B3_REQUIRED, BLK_B4_REQUIRED, BLK_B5_REQUIRED, BLK_B6_REQUIRED, BLK_B7_REQUIRED, BLK_B8_REQUIRED, BLK_B9_REQUIRED};
+        boolean[] pass = new boolean[9];
+        pass[0] = (dir > 0 ? e9 > e21 : e9 < e21) && st1 == dir;
+        pass[1] = adx > BLK_ADX_MIN;
+        pass[2] = dir > 0 ? (l1[L1] <= e21 && c1[L1] > e9 && c1[L1] > b1.o[L1]) : (h1[L1] >= e21 && c1[L1] < e9 && c1[L1] < b1.o[L1]);
+        pass[3] = sideOk && (dir > 0 ? (lo <= e10[L] && cl > e10[L] && cl > o) : (hi >= e10[L] && cl < e10[L] && cl < o));
+        pass[4] = on[4] && blkTopMover(pair, nowMs) == dir;
+        pass[5] = sideOk && L - lastCross <= BLK_CROSS_LOOKBACK;
+        pass[6] = dir * hist > 0;
+        pass[7] = dir > 0 ? rsi < 70 : rsi > 30;
+        pass[8] = volOk && !Double.isNaN(vavg) && !Double.isNaN(v15[L]) && v15[L] >= BLK_VOL_RATIO * vavg;
+        int score = 0, enabled = 0; StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 9; i++) {
+            if (!on[i]) continue;
+            enabled++;
+            if (pass[i]) { score++; sb.append("B").append(i + 1).append(' '); }
+            else if (req[i]) return fail(r, "blk_required", side + ": required block B" + (i + 1) + " failed");
+        }
+        r.dir = dir; r.candleOpen = b.t[L]; r.emaFast = e10[L]; r.emaSlow = e20[L]; r.adx15 = adx;
+        r.v3 = String.format(Locale.ROOT, "BLOCK %s score %d/%d [%s] | 4H EMA50/200 %.6g/%.6g | 1H ADX %.1f MACD %.3g | 15M RSI %.1f close %.6g",
+                side, score, enabled, sb.toString().trim(), e50, e200, adx, hist, rsi, cl);
+        r.trigReason = r.v3;
+        if (score < Math.min(BLK_MIN_SCORE, enabled)) return fail(r, "blk_score", r.v3 + " < min " + BLK_MIN_SCORE);
+        double dev = dir * (price - cl) / cl * 100.0;
+        if (dev > BLK_MAX_ENTRY_DEV_PCT) return fail(r, "blk_deviation", String.format(Locale.ROOT, "%s: live %.6g is %.2f%% worse than the 15M close", side, price, dev));
+        if (priceAgeMs >= 0 && priceAgeMs > ENTRY_MAX_PRICE_AGE_MS) return fail(r, "stalePrice", "last trade is " + (priceAgeMs / 1000) + "s old");
+        int end = closedEnd(s5, alignedStart(nowMs, FIVE_MIN_MS, 0L));
+        if (end > 0 && Math.abs(price - s5.c[end - 1]) / s5.c[end - 1] * 100 > ENTRY_SPIKE_JUMP_PCT) return fail(r, "spike", "live price jumped more than " + ENTRY_SPIKE_JUMP_PCT + "% from the last 5M close");
+        if (ENTRY_LIQUIDITY_CHECK_ENABLED) { double nt = avgNotional(s5, nowMs); if (!Double.isNaN(nt) && nt < ENTRY_MIN_AVG_5M_NOTIONAL_USDT) return fail(r, "illiquid", "avg 5M notional too low"); }
+        r.signal = dir > 0 ? "BUY" : "SELL"; r.code = "signal";
+        r.reason = r.v3 + String.format(Locale.ROOT, " | live %.6g (dev %.2f%%)", price, dev);
+        return r;
+    }
+
+    private static Revalidation revalidateBlk(String pair, boolean isLong) {
+        Revalidation rv = new Revalidation();
+        long now = System.currentTimeMillis();
+        Series5 s = getSeries(pair, now); Series5 h1 = getHistory1h(pair, now);
+        double[] lp = getLastTradeInfo(pair); rv.price = lp[0];
+        Eval ev = s == null ? fail(new Eval(), "noData", "no fresh 5M data") : blkEvaluate(pair, s, h1, rv.price, (long) lp[1], now);
+        String want = isLong ? "BUY" : "SELL";
+        rv.reason = ev.signal.equals(want) ? null : "pre-order revalidation: now " + ev.signal + " - " + ev.reason;
+        if (rv.reason == null) { String lim = positionLimitReason(isLong); if (lim != null) rv.reason = "pre-order " + lim; }
+        if (rv.reason == null) { String m = marketSafetyReason(pair, isLong); if (m != null) rv.reason = "pre-order market check: " + m; }
+        System.out.println("  [REVALIDATE-BLOCK] " + pair + " " + want + " price=" + rv.price + " | -> " + (rv.reason == null ? "PASS (order allowed)" : "FAIL (no order): " + rv.reason));
+        return rv;
+    }
+
+    // ---------------- LONG / SHORT position limit ----------------
+    // {long count, short count} of the currently open positions (exchange in LIVE, paper trades in PAPER). null = unknown (API failure)
+    static int[] openLongShort() {
+        int lo = 0, sh = 0;
+        if (LIVE_TRADING_ENABLED) {
+            Map<String, JSONObject> m = getOpenPositionsMapCached(POSITIONS_CACHE_MS);
+            if (m == null) return null;
+            for (Map.Entry<String, JSONObject> en : m.entrySet()) {
+                double q = en.getValue().optDouble("active_pos", 0);
+                if (q > 0) lo++; else if (q < 0) sh++;
+                else { TradeInfo t = tradeState.get(en.getKey()); if (t != null) { if (t.isLong) lo++; else sh++; } }
+            }
+        } else {
+            for (PaperTrade p : paperTrades.values()) { if (p.isLong) lo++; else sh++; }
+        }
+        return new int[]{lo, sh};
+    }
+    // null = a new position of this side is allowed
+    static String positionLimitReason(boolean isLong) {
+        if (!POSITION_LIMIT_ENABLED) return null;
+        int[] c = openLongShort();
+        if (c == null) return "position limit: positions API failed - cannot count LONG / SHORT";
+        return positionLimitCheck(isLong, c[0], c[1]);
+    }
+    static String positionLimitCheck(boolean isLong, int longs, int shorts) {
+        if (longs + shorts >= MAX_TOTAL_POSITIONS) return "position limit: " + (longs + shorts) + " open >= MAX_TOTAL_POSITIONS " + MAX_TOTAL_POSITIONS;
+        if (isLong && longs >= MAX_LONG_POSITIONS) return "position limit: " + longs + " LONG open >= MAX_LONG_POSITIONS " + MAX_LONG_POSITIONS;
+        if (!isLong && shorts >= MAX_SHORT_POSITIONS) return "position limit: " + shorts + " SHORT open >= MAX_SHORT_POSITIONS " + MAX_SHORT_POSITIONS;
+        return null;
+    }
+
     private static Revalidation revalidateSwing(String pair, boolean isLong) {
         Revalidation rv = new Revalidation();
         long now = System.currentTimeMillis();
@@ -3233,12 +3425,18 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             return;
         }
         System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
-                + (SWING_ENABLED ? " | ENTRY=SWING (MOMO line below NOT used)" : "") + " | MOMO ENTRY: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
+                + (BLOCK_ENABLED ? " | ENTRY=BLOCK SCORE (MOMO line below NOT used)" : SWING_ENABLED ? " | ENTRY=SWING (MOMO line below NOT used)" : "") + " | MOMO ENTRY: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
                 + "% minimum, top " + MOMO_TOP_N + " gainers / losers per timeframe -> 15M EMA" + MOMO_EMA_FAST + "/" + MOMO_EMA_SLOW + " cross in that direction (last " + MOMO_CROSS_LOOKBACK
                 + " closed 15M candles) | 1H MACD filter=" + MOMO_MACD_1H_FILTER_ENABLED + " | 15M ADX<" + MOMO_ADX_15M_MAX + " filter=" + MOMO_ADX_15M_FILTER_ENABLED + " | market mood filter=" + (MOOD_FILTER_ENABLED ? "ON (" + MOOD_BREADTH_PERCENT + "% breadth on 4H+24H + BTC 24H, BTC 4H guard " + MOOD_BTC_4H_BLOCK_PERCENT + "%)" : "OFF") + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
                 + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | leverage=" + LEVERAGE + "x | liquid list=" + USE_LIQUID_LIST
                 + " (" + COINS_TO_TRADE.length + " symbols) ===");
-        if (SWING_ENABLED) System.out.println("=== ENTRY LOGIC = SWING PULLBACK: 4H EMA50/200 + Supertrend bias | 1H EMA9/21 + Supertrend + ADX>" + SWING_ADX_MIN + " | 1H pullback to EMA21 + EMA9 reclaim | exit SL " + FIXED_SL_PERCENT + "% / TP " + FIXED_TP_PERCENT + "% fixed ===");
+        if (BLOCK_ENABLED) System.out.println("=== ENTRY LOGIC = BLOCK SCORE: 4H EMA50/200 + Supertrend direction | blocks ON: "
+                + (BLK_B1_ON ? "B1 " : "") + (BLK_B2_ON ? "B2 " : "") + (BLK_B3_ON ? "B3 " : "") + (BLK_B4_ON ? "B4 " : "") + (BLK_B5_ON ? "B5 " : "") + (BLK_B6_ON ? "B6 " : "") + (BLK_B7_ON ? "B7 " : "") + (BLK_B8_ON ? "B8 " : "") + (BLK_B9_ON ? "B9 " : "")
+                + "| min score " + BLK_MIN_SCORE + " | 15M close + " + (BLK_ENTRY_WINDOW_MS / 60_000L) + " min window | exit SL " + FIXED_SL_PERCENT + "% / TP " + FIXED_TP_PERCENT + "% ===");
+        System.out.println("=== Position limit: " + (POSITION_LIMIT_ENABLED ? "ON (total " + MAX_TOTAL_POSITIONS + " | LONG max " + MAX_LONG_POSITIONS + " | SHORT max " + MAX_SHORT_POSITIONS + ")" : "OFF (only MAX_OPEN_POSITIONS " + MAX_OPEN_POSITIONS + ")") + " ===");
+        if (POSITION_LIMIT_ENABLED && MAX_LONG_POSITIONS + MAX_SHORT_POSITIONS < MAX_TOTAL_POSITIONS)
+            System.err.println("WARNING: MAX_LONG_POSITIONS + MAX_SHORT_POSITIONS is below MAX_TOTAL_POSITIONS - the total can never be reached");
+        if (SWING_ENABLED && !BLOCK_ENABLED) System.out.println("=== ENTRY LOGIC = SWING PULLBACK: 4H EMA50/200 + Supertrend bias | 1H EMA9/21 + Supertrend + ADX>" + SWING_ADX_MIN + " | 1H pullback to EMA21 + EMA9 reclaim | exit SL " + FIXED_SL_PERCENT + "% / TP " + FIXED_TP_PERCENT + "% fixed ===");
         if (MOMO_V3_ENABLED) System.out.println("=== ENTRY LOGIC = MOMO V3: 1H top " + V3_TOP_N + " movers (>= " + V3_MIN_1H_CHANGE + "%, valid " + (V3_CANDIDATE_VALID_MS / HOUR_MS)
                 + "h) -> 4H EMA50/200 (sep > " + V3_4H_NEUTRAL_PCT + "%) -> 1H EMA20/50 -> 15M pullback to EMA" + (V3_DEEP_PULLBACK ? "20" : "10") + " + reclaim (body >= " + V3_MIN_BODY_PCT
                 + "%, ext <= " + V3_MAX_EXT_ATR + " ATR, range <= " + V3_MAX_RANGE_ATR + " ATR) -> max entry deviation " + V3_MAX_ENTRY_DEV_PCT + "% | the MOMO v2 line above is NOT used ===");
@@ -3300,11 +3498,16 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 }
 
                 if (active.size() + paperTrades.size() >= MAX_OPEN_POSITIONS) break;
+                if (POSITION_LIMIT_ENABLED && active.size() + paperTrades.size() >= MAX_TOTAL_POSITIONS) break;
                 if (active.contains(pair) || paperTrades.containsKey(pair)) continue;   // no duplicate / conflicting position per symbol
                 if (System.currentTimeMillis() - lastTradeTime.getOrDefault(pair, 0L) < COOLDOWN_MS) continue;
 
+                if (BLOCK_ENABLED) {
+                    long nw = System.currentTimeMillis();
+                    if (nw - alignedStart(nw, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS) > BLK_ENTRY_WINDOW_MS) { reject(rej, "blk_window"); continue; }
+                }
                 // SWING: entries only in the first SWING_ENTRY_WINDOW_MS after a 1H close -> no data requests outside the window
-                if (SWING_ENABLED) {
+                if (SWING_ENABLED && !BLOCK_ENABLED) {
                     long nw = System.currentTimeMillis();
                     if (nw - alignedStart(nw, HOUR_MS, HTF_ALIGN_OFFSET_MS) > SWING_ENTRY_WINDOW_MS) { reject(rej, "sw_window"); continue; }
                 }
@@ -3312,6 +3515,30 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 Series5 s = getSeries(pair, System.currentTimeMillis());
                 if (s == null) { reject(rej, "noData"); continue; }
                 momoRecord(pair, s, System.currentTimeMillis());                       // scanner: top movers + market mood (V3: trade-log snapshot only)
+
+                if (BLOCK_ENABLED) {
+                    long nowB = System.currentTimeMillis();
+                    v3Record(pair, s, nowB);                                           // 1H change for the B5 top-mover ranking
+                    Series5 h1 = getHistory1h(pair, nowB);
+                    Eval quick = blkEvaluate(pair, s, h1, s.c[s.n - 1], -1, nowB);
+                    if (quick.signal.equals("NO TRADE")) { reject(rej, quick.code); continue; }
+                    if (positionLimitReason(quick.dir > 0) != null) { reject(rej, quick.dir > 0 ? "limit_long" : "limit_short"); continue; }
+                    stage2++;
+                    double[] lpb = getLastTradeInfo(pair);
+                    Eval ev = blkEvaluate(pair, s, h1, lpb[0], (long) lpb[1], System.currentTimeMillis());
+                    if (ev.signal.equals("NO TRADE")) { reject(rej, "live_" + ev.code); if (LOG_NO_TRADE_DETAIL) logEval(pair, ev); continue; }
+                    boolean isLongB = ev.dir > 0;
+                    String sigKeyB = pair + "|" + (isLongB ? "LONG" : "SHORT");
+                    if (isSignalRegistered(lastSignalCandle, sigKeyB, ev.candleOpen)) { reject(rej, "duplicateSignal"); continue; }
+                    String attKeyB = sigKeyB + "|" + ev.candleOpen;
+                    if (signalAttempts.size() > 5000) signalAttempts.clear();
+                    if (signalAttempts.getOrDefault(attKeyB, 0) >= MAX_SIGNAL_ATTEMPTS_PER_1H) { reject(rej, "maxAttempts"); continue; }
+                    signals++;
+                    logEval(pair, ev);
+                    signalAttempts.merge(attKeyB, 1, Integer::sum);
+                    if (handleSignal(pair, isLongB, ev.v3.replace("\"", "'"), active)) { registerSignal(lastSignalCandle, sigKeyB, ev.candleOpen); invalidatePositionsCache(); }
+                    continue;
+                }
 
                 if (SWING_ENABLED) {
                     long nowS = System.currentTimeMillis();
@@ -3638,6 +3865,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             check("V3 completed 1H change computed from 5M candles", c1h != null && (long) c1h[1] == hs);
             V3_SCAN.clear(); V3_CAND.clear();
         }
+        System.out.println("[Test] LONG / SHORT position limit");
+        check("limit: total full blocks both sides", positionLimitCheck(true, MAX_LONG_POSITIONS, MAX_TOTAL_POSITIONS - MAX_LONG_POSITIONS) != null && positionLimitCheck(false, MAX_TOTAL_POSITIONS - MAX_SHORT_POSITIONS, MAX_SHORT_POSITIONS) != null);
+        check("limit: LONG side full blocks only LONG", positionLimitCheck(true, MAX_LONG_POSITIONS, 0) != null && (MAX_LONG_POSITIONS >= MAX_TOTAL_POSITIONS || positionLimitCheck(false, MAX_LONG_POSITIONS, 0) == null));
+        check("limit: SHORT side full blocks only SHORT", positionLimitCheck(false, 0, MAX_SHORT_POSITIONS) != null && (MAX_SHORT_POSITIONS >= MAX_TOTAL_POSITIONS || positionLimitCheck(true, 0, MAX_SHORT_POSITIONS) == null));
+        check("limit: free slots allow entries", positionLimitCheck(true, 0, 0) == null && positionLimitCheck(false, 0, 0) == null);
         System.out.println("\n=== SELF-TEST " + (testsFailed == 0 ? "PASSED" : "FAILED") + ": " + (testsRun - testsFailed) + "/" + testsRun + " ===");
         return testsFailed == 0;
     }
