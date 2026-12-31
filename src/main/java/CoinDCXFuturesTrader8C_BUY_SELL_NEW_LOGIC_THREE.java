@@ -231,7 +231,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final boolean BLK_B2_ON = true,  BLK_B2_REQUIRED = false;
     static final boolean BLK_B3_ON = true,  BLK_B3_REQUIRED = false;
     static final boolean BLK_B4_ON = true,  BLK_B4_REQUIRED = false;
-    static final boolean BLK_B5_ON = false,  BLK_B5_REQUIRED = false;
+    static final boolean BLK_B5_ON = true,  BLK_B5_REQUIRED = false;
     static final boolean BLK_B6_ON = true,  BLK_B6_REQUIRED = false;
     static final boolean BLK_B7_ON = true,  BLK_B7_REQUIRED = false;
     static final boolean BLK_B8_ON = true,  BLK_B8_REQUIRED = false;
@@ -240,7 +240,8 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final int     BLK_TOP_N = 50;
     static final double  BLK_VOL_RATIO = 1.2;
     static final int     BLK_CROSS_LOOKBACK = 12;
-    static final long    BLK_ENTRY_WINDOW_MS = 14 * 60_000L;   // after the 15M close
+    static final long    BLK_ENTRY_WINDOW_MS = 14 * 60_000L;   // after the 15M close (whole candle, so a slow scan still reaches every coin)
+    static final boolean BLK_FAST_PREFILTER = true;            // 4H bias + 1H blocks from the cached 1H history BEFORE any 5M request
     static final double  BLK_MAX_ENTRY_DEV_PCT = 0.50;         // live price at most this % worse than the 15M close
 
     // =========================================================================
@@ -300,7 +301,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final long RATE_LIMIT_PAUSE_MS = 20_000L;         // after an HTTP 429 every public request waits this long (all requests share the limit)
 
     static final int HIST_5M       = 1200;   // 5M history kept per symbol (100h: the 1H MACD needs ~100 1H candles, 24H change 288, 15M EMA/ADX 180+). First load = 3 requests, then refreshed once per hour (incremental)
-    static final int SCAN_FETCH_5M = 80;     // small request every minute for the newest 5M candles
+    static final int SCAN_FETCH_5M = 24;       // small request every minute for the newest 5M candles
 
     // =========================================================================
     // Timing / duplicate protection
@@ -3230,6 +3231,41 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
     // ---------------- BLOCK SCORE entry ----------------
+    // ---- fast pre-filter: 4H direction + the 1H-only blocks from the cached 1H history (no 5M request).
+    //      Returns null = go on with the full evaluation, otherwise the reject code. Also records the 1H change for B5.
+    static final Map<String, Long> BLK_DONE = new ConcurrentHashMap<>();   // pair -> 15M candle already fully rejected
+    static String blkPrefilter(String pair, Series5 s1h, long nowMs) {
+        if (s1h == null || s1h.n == 0) return null;
+        long cur1 = alignedStart(nowMs, HOUR_MS, HTF_ALIGN_OFFSET_MS), cur4 = alignedStart(nowMs, FOUR_HOUR_MS, HTF_ALIGN_OFFSET_MS);
+        Bars b4 = aggComplete(s1h, HOUR_MS, FOUR_HOUR_MS, cur4);
+        if (b4.n < 200 || b4.t[b4.n - 1] != cur4 - FOUR_HOUR_MS) return null;           // let the full check report it
+        Bars b1 = aggComplete(s1h, HOUR_MS, HOUR_MS, cur1);
+        if (b1.n < 200 || b1.t[b1.n - 1] != cur1 - HOUR_MS) return null;
+        int L1 = b1.n - 1;
+        if (b1.c[L1 - 1] > 0) V3_SCAN.put(pair, new double[]{(b1.c[L1] - b1.c[L1 - 1]) / b1.c[L1 - 1] * 100.0, b1.t[L1]});
+        double[] h4 = Arrays.copyOf(b4.h, b4.n), l4 = Arrays.copyOf(b4.l, b4.n), c4 = Arrays.copyOf(b4.c, b4.n);
+        int K = b4.n - 1;
+        double e50 = blkEma(c4, 50)[K], e200 = blkEma(c4, 200)[K]; int st4 = swSupertrend(h4, l4, c4, 10, 3.0)[K];
+        int dir = (e50 > e200 && st4 > 0) ? 1 : (e50 < e200 && st4 < 0) ? -1 : 0;
+        if (dir == 0) return "blk_4hBias";
+        double[] h1 = Arrays.copyOf(b1.h, b1.n), l1 = Arrays.copyOf(b1.l, b1.n), c1 = Arrays.copyOf(b1.c, b1.n);
+        double e9 = blkEma(c1, 9)[L1], e21 = blkEma(c1, 21)[L1]; int st1 = swSupertrend(h1, l1, c1, 10, 3.0)[L1];
+        double adx = swAdx(h1, l1, c1, 14)[L1];
+        double[] m12 = blkEma(c1, 12), m26 = blkEma(c1, 26), md = new double[c1.length];
+        for (int i = 0; i < c1.length; i++) md[i] = m12[i] - m26[i];
+        double hist = md[L1] - blkEma(md, 9)[L1];
+        boolean p1 = (dir > 0 ? e9 > e21 : e9 < e21) && st1 == dir, p2 = adx > BLK_ADX_MIN;
+        boolean p3 = dir > 0 ? (l1[L1] <= e21 && c1[L1] > e9 && c1[L1] > b1.o[L1]) : (h1[L1] >= e21 && c1[L1] < e9 && c1[L1] < b1.o[L1]);
+        boolean p7 = dir * hist > 0;
+        boolean[][] blk = {{BLK_B1_ON, BLK_B1_REQUIRED, p1}, {BLK_B2_ON, BLK_B2_REQUIRED, p2}, {BLK_B3_ON, BLK_B3_REQUIRED, p3}, {BLK_B7_ON, BLK_B7_REQUIRED, p7}};
+        int enabled = 0, pass = 0;
+        for (boolean[] x : blk) if (x[0]) { enabled++; if (x[2]) pass++; else if (x[1]) return "blk_required"; }
+        int rest = (BLK_B4_ON ? 1 : 0) + (BLK_B5_ON ? 1 : 0) + (BLK_B6_ON ? 1 : 0) + (BLK_B8_ON ? 1 : 0) + (BLK_B9_ON ? 1 : 0);   // 15M / ranking blocks: best case all pass
+        enabled += rest;
+        if (pass + rest < Math.min(BLK_MIN_SCORE, enabled)) return "blk_score";
+        return null;
+    }
+
     static double[] blkRsi(double[] c, int p) { int n = c.length; double[] u = new double[n], d = new double[n];
         for (int i = 1; i < n; i++) { double x = c[i] - c[i - 1]; if (x > 0) u[i] = x; else d[i] = -x; }
         double[] U = swRma(u, p), D = swRma(d, p), r = new double[n];
@@ -3504,7 +3540,14 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
 
                 if (BLOCK_ENABLED) {
                     long nw = System.currentTimeMillis();
-                    if (nw - alignedStart(nw, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS) > BLK_ENTRY_WINDOW_MS) { reject(rej, "blk_window"); continue; }
+                    long c15 = alignedStart(nw, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS);
+                    if (nw - c15 > BLK_ENTRY_WINDOW_MS) { reject(rej, "blk_window"); continue; }
+                    Long done = BLK_DONE.get(pair);
+                    if (done != null && done == c15) { reject(rej, "blk_doneThisCandle"); continue; }      // already rejected on this 15M candle
+                    if (BLK_FAST_PREFILTER) {
+                        String pf = blkPrefilter(pair, getHistory1h(pair, nw), nw);
+                        if (pf != null) { reject(rej, pf); BLK_DONE.put(pair, c15); continue; }
+                    }
                 }
                 // SWING: entries only in the first SWING_ENTRY_WINDOW_MS after a 1H close -> no data requests outside the window
                 if (SWING_ENABLED && !BLOCK_ENABLED) {
@@ -3521,7 +3564,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                     v3Record(pair, s, nowB);                                           // 1H change for the B5 top-mover ranking
                     Series5 h1 = getHistory1h(pair, nowB);
                     Eval quick = blkEvaluate(pair, s, h1, s.c[s.n - 1], -1, nowB);
-                    if (quick.signal.equals("NO TRADE")) { reject(rej, quick.code); continue; }
+                    if (quick.signal.equals("NO TRADE")) {
+                        reject(rej, quick.code);
+                        if (quick.code.equals("blk_score") || quick.code.equals("blk_4hBias") || quick.code.equals("blk_required")) BLK_DONE.put(pair, alignedStart(nowB, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS));
+                        continue;
+                    }
                     if (positionLimitReason(quick.dir > 0) != null) { reject(rej, quick.dir > 0 ? "limit_long" : "limit_short"); continue; }
                     stage2++;
                     double[] lpb = getLastTradeInfo(pair);
