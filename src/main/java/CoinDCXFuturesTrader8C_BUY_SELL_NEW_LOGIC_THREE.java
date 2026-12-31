@@ -19,19 +19,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 // =============================================================================
-// CoinDCX FUTURES BOT - MOMENTUM STRATEGY (MOMO v2 + MOMO V3)
-//
-//   MOMO V3 (MOMO_V3_ENABLED = true, default) - momentum candidate + trend pullback reclaim:
-//     1. CANDIDATE: completed 1H candle change (close vs previous close) - top V3_TOP_N gainers with >= +V3_MIN_1H_CHANGE% = LONG
-//        candidate, top V3_TOP_N losers with <= -V3_MIN_1H_CHANGE% = SHORT candidate. Valid V3_CANDIDATE_VALID_MS (4h) after the
-//        1H candle closed, refreshed when it qualifies again. A coin is never a LONG and SHORT candidate at the same time.
-//     2. COIN 4H TREND (completed 4H candles, min 200): LONG EMA50 > EMA200, SHORT EMA50 < EMA200, separation > V3_4H_NEUTRAL_PCT.
-//     3. COIN 1H TREND (completed 1H candles): LONG EMA20 > EMA50 and close > EMA20, SHORT the mirror.
-//     4. 15M PULLBACK + RECLAIM on the last COMPLETED 15M candle: LONG EMA10 > EMA20, low <= EMA10, close > EMA10, bullish,
-//        close in the upper 50% of the range, body >= 40%, range <= 3 ATR, (close - EMA20) <= 1.5 ATR. SHORT the mirror.
-//     5. EXECUTION: live price may be at most V3_MAX_ENTRY_DEV_PCT worse than the signal close; one entry per reclaim candle.
-//     No BTC veto, no market-mood filter, no MACD / ADX in V3. Exit = the unchanged V5 exit (fixed SL/TP, break-even, trailing).
-//   MOMO v2 (MOMO_V3_ENABLED = false) - the previous logic below, unchanged:
+// CoinDCX FUTURES BOT - MOMENTUM STRATEGY (MOMO v2)
 //
 //   1. TOP MOVERS - rolling % change of every symbol on 15M / 1H / 4H / 24H (live price vs the price that long ago), OR condition:
 //        LONG  candidate: in the top MOMO_TOP_N GAINERS of ANY timeframe (and that change >= +its minimum MOMO_CHANGE_xx)
@@ -54,27 +42,27 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     // Execution mode  (false = PAPER. Switch to true only after paper results are good)
     // =========================================================================
-    static final boolean LIVE_TRADING_ENABLED = true;  // MOMO V3 is NEW: paper-test first, switch to true only after the paper results look right
+    static final boolean LIVE_TRADING_ENABLED = true;   // NEW STRATEGY: paper-test first, switch to true only after the paper results look right
 
     // =========================================================================
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 6.0;    // V5 exit
-    static final double  FIXED_TP_PERCENT = 20.0;   // V5 exit
+    static final double  FIXED_SL_PERCENT = 5.0;
+    static final double  FIXED_TP_PERCENT = 20.0;
 
     // =========================================================================
     // Break-even + Profit Lock  (LIVE mode only)  -- SL only, TP is never changed by this feature
     // =========================================================================
-    static final boolean BREAKEVEN_ENABLED = true;            // MASTER SWITCH: false = break-even / profit-lock OFF
-    static final double  BREAKEVEN_TRIGGER_PERCENT = 6.0;     // favourable move (% of entry) that activates break-even
-    static final double  PROFIT_LOCK_PERCENT       = 4.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
+    static final boolean BREAKEVEN_ENABLED = true;           // MASTER SWITCH: false = break-even / profit-lock OFF
+    static final double  BREAKEVEN_TRIGGER_PERCENT = 6.0;    // favourable move (% of entry) that activates break-even
+    static final double  PROFIT_LOCK_PERCENT       = 3.0;    // SL goes to entry +PROFIT_LOCK% (LONG) / entry -PROFIT_LOCK% (SHORT). 0 = exact break-even
 
     // =========================================================================
     // Dynamic trailing SL / TP  (LIVE mode only)
     // =========================================================================
-    static final boolean TRAILING_ENABLED = true;             // MASTER SWITCH: false = fixed SL/TP only, no trailing
-    static final double  TRAIL_ACTIVATION_PERCENT = 6.0;     // trailing starts after price moves this % in profit
+    static final boolean TRAILING_ENABLED = true;            // MASTER SWITCH: false = fixed SL/TP only, no trailing
+    static final double  TRAIL_ACTIVATION_PERCENT = 10.0;     // trailing starts after price moves this % in profit
     static final double  TRAIL_STEP_PERCENT       = 1.0;     // SL/TP are moved only when price advanced this % beyond the last trail point
     static final long    TRAIL_CHECK_INTERVAL_MS  = 1_000L; // how often open positions are checked for trailing
     static final int     TRAIL_UPDATE_MAX_RETRIES = 3;       // SL/TP replace attempts per update
@@ -92,7 +80,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
     static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = false;    // hard target: close ALL when NET portfolio profit >= target
-    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 10.0;     // 3.0 / 4.0 / 5.0 ...
+    static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 1.5;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
 
@@ -150,9 +138,9 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // =========================================================================
     // Capital configuration (unchanged except leverage)
     // =========================================================================
-    private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
+    private static final double FIXED_MARGIN = 800.0;   // legacy sizing: notional INR value = FIXED_MARGIN
     private static final int    LEVERAGE     = 5;        // was 6
-    static final double  USDT_INR_RATE       = 106.0;
+    static final double  USDT_INR_RATE       = 102.0;
 
     // =========================================================================
     // Time constants / candle alignment
@@ -196,23 +184,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     static final double  MOMO_MACD_1H_MIN_PCT = 0.0;           // minimum histogram in the trade direction, % of price
     static final boolean MOMO_ADX_15M_FILTER_ENABLED = true;   // 15M ADX(14) must be BELOW the max (trend not already exhausted)
     static final double  MOMO_ADX_15M_MAX = 30.0;              // ADX at or above this = no entry
-
-    // =========================================================================
-    // MOMO V3 strategy (momentum candidate + trend pullback reclaim)
-    // =========================================================================
-    static final boolean MOMO_V3_ENABLED = true;               // true = V3 entry logic, false = MOMO v2 entry logic above
-    static final int     V3_TOP_N = 50;                        // candidate pool: top N 1H gainers (LONG) / losers (SHORT)
-    static final double  V3_MIN_1H_CHANGE = 1.0;               // completed 1H candle change (close vs previous close), %
-    static final long    V3_CANDIDATE_VALID_MS = 4 * 60 * 60_000L;   // candidate validity after the qualifying 1H candle closed
-    static final double  V3_4H_NEUTRAL_PCT = 0.50;             // |EMA50 - EMA200| / EMA200 at or below this = neutral -> no entry
-    static final int     V3_4H_MIN_CANDLES = 200;              // completed 4H candles needed for EMA200 (else the coin is excluded)
-    static final int     V3_HIST_1H = 1000;                    // 1H history kept per candidate coin (= 250 4H candles)
-    static final double  V3_MIN_BODY_PCT = 40.0;               // reclaim candle body, % of its high-low range
-    static final double  V3_CLOSE_IN_RANGE = 0.50;             // LONG close in the upper 50% / SHORT in the lower 50% of the range
-    static final double  V3_MAX_EXT_ATR = 1.5;                 // signal close at most this many ATR beyond EMA20
-    static final double  V3_MAX_RANGE_ATR = 3.0;               // reclaim candle range above this many ATR = abnormal -> reject
-    static final double  V3_MAX_ENTRY_DEV_PCT = 0.30;          // live price at most this % worse than the signal close
-    static final boolean V3_DEEP_PULLBACK = false;             // false = P1 (low touches EMA10), true = P2 (low reaches EMA20)
 
     // =========================================================================
     // Entry safety
@@ -2578,7 +2549,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         double macd1h = Double.NaN;    // 1H MACD histogram, % of price, signed: + = in the trade direction
         double adx15 = Double.NaN;     // 15M ADX(14)
         String trigReason = "";
-        String v3 = "";                // V3 indicator readings at the signal (trade-log context)
     }
 
     // Rolling % change: `price` vs the close of the last 5M candle that had closed `tfMs` ago. NaN = not enough / stale data.
@@ -2805,181 +2775,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         return adx;
     }
 
-
-    // =========================================================================
-    // MOMO V3 - candidate scanner, trend filters, 15M pullback + reclaim
-    // =========================================================================
-    private static final Map<String, Series5> hist1h = new ConcurrentHashMap<>();
-    private static final Map<String, Long> hist1hHour = new ConcurrentHashMap<>();
-
-    // 1H history (V3_HIST_1H candles) for candidate coins, refreshed at most once per hour (incremental).
-    // The hour is only marked as fetched once the just-closed 1H candle is present, so a late candle is retried.
-    private static Series5 getHistory1h(String pair, long nowMs) {
-        long hour = alignedStart(nowMs, HOUR_MS, 0L);
-        Series5 h = hist1h.get(pair);
-        Long fetched = hist1hHour.get(pair);
-        if (h != null && fetched != null && fetched == hour) return h;
-        Series5 fresh = null;
-        if (h != null && h.n > 0) {
-            long need = (nowMs - h.t[h.n - 1]) / HOUR_MS + 3;
-            if (need <= MAX_BARS_PER_CALL - 20) {
-                Series5 inc = toSeries(sortByTime(fetchCandlesPaged(pair, "60", 60, (int) need)));
-                if (inc != null && inc.n > 0) fresh = trimSeries(mergeSeries(h, inc), V3_HIST_1H);
-            }
-        }
-        if (fresh == null) fresh = toSeries(sortByTime(fetchCandlesPaged(pair, "60", 60, V3_HIST_1H)));
-        if (fresh == null || fresh.n == 0) return h;
-        hist1h.put(pair, fresh);
-        boolean lastClosedPresent = false;
-        for (int i = fresh.n - 1; i >= 0; i--) if (fresh.t[i] == hour - HOUR_MS) { lastClosedPresent = true; break; }
-        if (lastClosedPresent) hist1hHour.put(pair, hour); else hist1hHour.remove(pair);
-        return fresh;
-    }
-
-    // completed 1H candle change (close vs previous close) from the 5M series: {change %, start of that 1H candle} or null
-    static double[] v3Change1h(Series5 s5, long nowMs) {
-        if (s5 == null || s5.n == 0) return null;
-        long cur1h = alignedStart(nowMs, HOUR_MS, HTF_ALIGN_OFFSET_MS);
-        Bars b = aggComplete(s5, HOUR_MS, cur1h);
-        if (b.n < 2) return null;
-        int L = b.n - 1;
-        if (b.t[L] != cur1h - HOUR_MS || b.t[L - 1] != b.t[L] - HOUR_MS || !(b.c[L - 1] > 0)) return null;
-        return new double[]{(b.c[L] - b.c[L - 1]) / b.c[L - 1] * 100.0, b.t[L]};
-    }
-
-    static final Map<String, double[]> V3_SCAN = new ConcurrentHashMap<>();   // pair -> {1H change %, start of that 1H candle}
-    static final Map<String, Long>     V3_CAND = new ConcurrentHashMap<>();   // "pair|L" / "pair|S" -> candidate expiry ms
-
-    static void v3Record(String pair, Series5 s5, long nowMs) {
-        double nt = avgNotional(s5, nowMs);
-        if (ENTRY_LIQUIDITY_CHECK_ENABLED && !Double.isNaN(nt) && nt < ENTRY_MIN_AVG_5M_NOTIONAL_USDT) { V3_SCAN.remove(pair); return; }
-        double[] c = v3Change1h(s5, nowMs);
-        if (c == null) V3_SCAN.remove(pair); else V3_SCAN.put(pair, c);
-    }
-
-    // +1 = qualifies as LONG candidate on the latest completed 1H candle, -1 = SHORT, 0 = no. why[0] = reason (optional)
-    static int v3Qualify(String pair, long nowMs, int universe, String[] why) {
-        double[] me = V3_SCAN.get(pair);
-        long hs = alignedStart(nowMs, HOUR_MS, HTF_ALIGN_OFFSET_MS) - HOUR_MS;
-        if (me == null || (long) me[1] != hs) { if (why != null) why[0] = "no completed 1H change"; return 0; }
-        int cnt = 0, rankUp = 1, rankDn = 1;
-        for (double[] v : V3_SCAN.values()) {
-            if ((long) v[1] != hs) continue;
-            cnt++;
-            if (v[0] > me[0]) rankUp++;
-            if (v[0] < me[0]) rankDn++;
-        }
-        int need = (int) Math.ceil(universe * MOMO_MIN_SCANNED_FRACTION);
-        if (cnt < need) { if (why != null) why[0] = "1H ranking warming up: " + cnt + " of " + need; return 0; }
-        if (me[0] >= V3_MIN_1H_CHANGE && rankUp <= V3_TOP_N) return 1;
-        if (me[0] <= -V3_MIN_1H_CHANGE && rankDn <= V3_TOP_N) return -1;
-        if (why != null) why[0] = String.format(Locale.ROOT, "1H %.2f%% (gainer rank %d / loser rank %d)", me[0], rankUp, rankDn);
-        return 0;
-    }
-
-    // registers / refreshes the candidate (validity counts from the close of the qualifying 1H candle). Opposite side removed.
-    static void v3UpdateCandidate(String pair, long nowMs, int universe) {
-        int q = v3Qualify(pair, nowMs, universe, null);
-        if (q == 0) return;
-        long close1h = (long) V3_SCAN.get(pair)[1] + HOUR_MS;
-        V3_CAND.put(pair + (q > 0 ? "|L" : "|S"), close1h + V3_CANDIDATE_VALID_MS);
-        V3_CAND.remove(pair + (q > 0 ? "|S" : "|L"));
-    }
-
-    // +1 / -1 = active candidate direction, 0 = none (expired entries are removed)
-    static int v3CandidateDir(String pair, long nowMs) {
-        Long l = V3_CAND.get(pair + "|L"), sh = V3_CAND.get(pair + "|S");
-        if (l != null && nowMs >= l) { V3_CAND.remove(pair + "|L"); l = null; }
-        if (sh != null && nowMs >= sh) { V3_CAND.remove(pair + "|S"); sh = null; }
-        return l != null ? 1 : sh != null ? -1 : 0;
-    }
-
-    // Full V3 decision for one direction. price/priceAgeMs = live price (stage 2); pass priceAgeMs < 0 when unknown.
-    static Eval v3Evaluate(Series5 s5, Series5 s1h, double price, long priceAgeMs, long nowMs, int dir) {
-        Eval r = new Eval();
-        r.price = price;
-        if (dir == 0) return fail(r, "v3_noCandidate", "not an active V3 candidate");
-        if (!(price > 0) || Double.isInfinite(price)) return fail(r, "noPrice", "no valid price");
-        String side = dir > 0 ? "LONG" : "SHORT";
-        String bad = validate5m(s5, nowMs);
-        if (bad != null) return fail(r, "5m_" + bad.substring(0, bad.indexOf(':')), bad);
-        if (s1h == null || s1h.n == 0) return fail(r, "v3_no1h", "no 1H history");
-
-        // ---- 4H coin trend ----
-        long cur4 = alignedStart(nowMs, FOUR_HOUR_MS, HTF_ALIGN_OFFSET_MS);
-        Bars b4 = aggComplete(s1h, HOUR_MS, FOUR_HOUR_MS, cur4);
-        if (b4.n < V3_4H_MIN_CANDLES || b4.t[b4.n - 1] != cur4 - FOUR_HOUR_MS)
-            return fail(r, "v3_4hHistory", "insufficient completed 4H history (" + b4.n + " of " + V3_4H_MIN_CANDLES + ") - coin excluded");
-        double[] c4 = Arrays.copyOf(b4.c, b4.n);
-        double e50 = emaSeries(c4, 50)[b4.n - 1], e200 = emaSeries(c4, 200)[b4.n - 1];
-        double sep = Math.abs(e50 - e200) / e200 * 100.0;
-        if (!(sep > V3_4H_NEUTRAL_PCT)) return fail(r, "v3_4hNeutral", String.format(Locale.ROOT, "%s: 4H EMA50/200 separation %.2f%% <= %.2f%% (neutral)", side, sep, V3_4H_NEUTRAL_PCT));
-        if (dir > 0 ? !(e50 > e200) : !(e50 < e200)) return fail(r, "v3_4hTrend", String.format(Locale.ROOT, "%s: 4H EMA50 %.6g vs EMA200 %.6g against the trade", side, e50, e200));
-
-        // ---- 1H coin trend ----
-        long cur1 = alignedStart(nowMs, HOUR_MS, HTF_ALIGN_OFFSET_MS);
-        Bars b1 = aggComplete(s1h, HOUR_MS, HOUR_MS, cur1);
-        if (b1.n < 60 || b1.t[b1.n - 1] != cur1 - HOUR_MS) return fail(r, "v3_1hHistory", "last completed 1H candle missing / not enough 1H history (" + b1.n + ")");
-        double[] c1 = Arrays.copyOf(b1.c, b1.n);
-        int L1 = b1.n - 1;
-        double h20 = emaSeries(c1, 20)[L1], h50 = emaSeries(c1, 50)[L1], hc = c1[L1];
-        if (dir > 0 ? !(h20 > h50 && hc > h20) : !(h20 < h50 && hc < h20))
-            return fail(r, "v3_1hTrend", String.format(Locale.ROOT, "%s: 1H EMA20 %.6g / EMA50 %.6g / close %.6g not aligned", side, h20, h50, hc));
-
-        // ---- 15M pullback + reclaim on the last COMPLETED 15M candle ----
-        long cur15 = alignedStart(nowMs, FIFTEEN_MIN_MS, HTF_ALIGN_OFFSET_MS);
-        Bars b = aggComplete(s5, FIFTEEN_MIN_MS, cur15);
-        if (b.n < 60 || b.t[b.n - 1] != cur15 - FIFTEEN_MIN_MS) return fail(r, "v3_15mHistory", "last completed 15M candle missing / not enough 15M history (" + b.n + ")");
-        int L = b.n - 1;
-        double[] c = Arrays.copyOf(b.c, b.n);
-        double[] f = emaSeries(c, 10), sl = emaSeries(c, 20);
-        // ATR14 of the candles BEFORE the signal candle (the signal candle itself is excluded)
-        double[] atr = calcATRSeries(Arrays.copyOf(b.h, L), Arrays.copyOf(b.l, L), Arrays.copyOf(b.c, L), 14);
-        double a = atr[L - 1];
-        double o = b.o[L], hi = b.h[L], lo = b.l[L], cl = b.c[L], rng = hi - lo;
-        r.emaFast = f[L]; r.emaSlow = sl[L];
-        if (Double.isNaN(f[L]) || Double.isNaN(sl[L]) || !(a > 0)) return fail(r, "v3_15mIndicators", "15M EMA / ATR not ready");
-        if (!(rng > 0) || !(o > 0)) return fail(r, "v3_badCandle", "invalid / zero-range 15M candle");
-        if (dir > 0 ? !(f[L] > sl[L]) : !(f[L] < sl[L])) return fail(r, "v3_15mTrend", String.format(Locale.ROOT, "%s: 15M EMA10 %.6g vs EMA20 %.6g against the trade", side, f[L], sl[L]));
-        double touch = V3_DEEP_PULLBACK ? sl[L] : f[L];
-        if (dir > 0 ? !(lo <= touch) : !(hi >= touch)) return fail(r, "v3_noPullback", String.format(Locale.ROOT, "%s: 15M candle did not pull back to EMA%s %.6g", side, V3_DEEP_PULLBACK ? "20" : "10", touch));
-        if (dir > 0 ? !(cl > f[L]) : !(cl < f[L])) return fail(r, "v3_noReclaim", String.format(Locale.ROOT, "%s: 15M close %.6g did not reclaim EMA10 %.6g", side, cl, f[L]));
-        if (dir > 0 ? !(cl > o) : !(cl < o)) return fail(r, "v3_candleColor", side + ": reclaim candle is not " + (dir > 0 ? "bullish" : "bearish"));
-        double pos = dir > 0 ? (cl - lo) / rng : (hi - cl) / rng;
-        if (pos < V3_CLOSE_IN_RANGE) return fail(r, "v3_closePosition", String.format(Locale.ROOT, "%s: close at %.0f%% of the range (need the %s %.0f%%)", side, pos * 100, dir > 0 ? "upper" : "lower", V3_CLOSE_IN_RANGE * 100));
-        double body = Math.abs(cl - o) / rng * 100.0;
-        if (body < V3_MIN_BODY_PCT) return fail(r, "v3_body", String.format(Locale.ROOT, "%s: body %.0f%% < %.0f%%", side, body, V3_MIN_BODY_PCT));
-        if (rng > V3_MAX_RANGE_ATR * a) return fail(r, "v3_bigCandle", String.format(Locale.ROOT, "%s: candle range %.2f ATR > %.1f ATR (abnormal)", side, rng / a, V3_MAX_RANGE_ATR));
-        double ext = dir * (cl - sl[L]) / a;
-        if (ext > V3_MAX_EXT_ATR) return fail(r, "v3_extended", String.format(Locale.ROOT, "%s: %.2f ATR beyond EMA20 > %.1f ATR", side, ext, V3_MAX_EXT_ATR));
-
-        r.v3 = String.format(Locale.ROOT, "4H sep %.2f%% | 1H EMA20/50 ok | 15M body %.0f%% pos %.0f%% ext %.2fATR range %.2fATR ATR %.4f%%",
-                sep, body, pos * 100, ext, rng / a, a / cl * 100);
-        r.dir = dir;
-        r.candleOpen = b.t[L];                  // one entry per reclaim candle
-        r.trigReason = String.format(Locale.ROOT, "V3 %s pullback-reclaim | signal close %.6g at %s | %s", side, cl, fmtTime(b.t[L] + FIFTEEN_MIN_MS), r.v3);
-
-        // ---- live execution checks ----
-        double dev = dir * (price - cl) / cl * 100.0;
-        if (dev > V3_MAX_ENTRY_DEV_PCT) return fail(r, "v3_deviation", String.format(Locale.ROOT, "%s: live %.6g is %.2f%% worse than the signal close %.6g (max %.2f%%)", side, price, dev, cl, V3_MAX_ENTRY_DEV_PCT));
-        if (priceAgeMs >= 0 && priceAgeMs > ENTRY_MAX_PRICE_AGE_MS) return fail(r, "stalePrice", "last trade is " + (priceAgeMs / 1000) + "s old");
-        int end = closedEnd(s5, alignedStart(nowMs, FIVE_MIN_MS, 0L));
-        if (end > 0 && Math.abs(price - s5.c[end - 1]) / s5.c[end - 1] * 100 > ENTRY_SPIKE_JUMP_PCT) return fail(r, "spike", "live price jumped more than " + ENTRY_SPIKE_JUMP_PCT + "% from the last 5M close");
-        if (ENTRY_LIQUIDITY_CHECK_ENABLED) {
-            double nt = avgNotional(s5, nowMs);
-            if (!Double.isNaN(nt) && nt < ENTRY_MIN_AVG_5M_NOTIONAL_USDT) return fail(r, "illiquid", String.format(Locale.ROOT, "avg 5M traded notional %.1f < %.1f", nt, ENTRY_MIN_AVG_5M_NOTIONAL_USDT));
-        }
-        r.signal = dir > 0 ? "BUY" : "SELL";
-        r.code = "signal";
-        r.reason = r.trigReason + String.format(Locale.ROOT, " | live %.6g (dev %.2f%%)", price, dev);
-        return r;
-    }
-
-    static String ctxOfV3(Eval ev, String pair) {
-        double[] me = V3_SCAN.get(pair);
-        return String.format(Locale.ROOT, "MOMO V3 %s | 1H %s | %s", ev.signal, me == null ? "?" : String.format(Locale.ROOT, "%.2f%%", me[0]), ev.v3).replace("\"", "'");
-    }
-
     static Eval fail(Eval r, String code, String reason) {
         if (r == null) return null;
         r.signal = "NO TRADE"; r.code = code; r.reason = reason;
@@ -3071,7 +2866,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Pre-order revalidation: the full decision again with the live price + top-movers rank + market mood + market check
     // =========================================================================
     private static Revalidation revalidateBeforeOrder(String pair, boolean isLong) {
-        if (MOMO_V3_ENABLED) return revalidateV3(pair, isLong);
         Revalidation rv = new Revalidation();
         long now = System.currentTimeMillis();
         Series5 s = getSeries(pair, now);
@@ -3102,31 +2896,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     }
 
 
-    // V3: the full V3 decision again on FRESH candles + live price, candidate still active, then the order-book check
-    private static Revalidation revalidateV3(String pair, boolean isLong) {
-        Revalidation rv = new Revalidation();
-        long now = System.currentTimeMillis();
-        int dir = isLong ? 1 : -1;
-        Series5 s = getSeries(pair, now);
-        Series5 h1 = getHistory1h(pair, now);
-        double[] lp = getLastTradeInfo(pair);
-        rv.price = lp[0];
-        Eval ev;
-        if (v3CandidateDir(pair, now) != dir) { ev = new Eval(); fail(ev, "v3_noCandidate", "V3 candidate expired / changed side"); }
-        else if (s == null) { ev = new Eval(); fail(ev, "noData", "no fresh 5M data"); }
-        else ev = v3Evaluate(s, h1, rv.price, (long) lp[1], System.currentTimeMillis(), dir);
-        String want = isLong ? "BUY" : "SELL";
-        rv.reason = ev.signal.equals(want) ? null : "pre-order revalidation: now " + ev.signal + " - " + ev.reason;
-        if (rv.reason == null) {
-            String m = marketSafetyReason(pair, isLong);
-            if (m != null) rv.reason = "pre-order market check: " + m;
-        }
-        System.out.println("  [REVALIDATE-V3] " + pair + " " + want + " price=" + rv.price + " | -> "
-                + (rv.reason == null ? "PASS (order allowed)" : "FAIL (no order): " + rv.reason));
-        if (rv.reason != null) logEval(pair, ev);
-        return rv;
-    }
-
     // =========================================================================
     // Main loop - one cycle per minute
     // =========================================================================
@@ -3144,9 +2913,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 + " closed 15M candles) | 1H MACD filter=" + MOMO_MACD_1H_FILTER_ENABLED + " | 15M ADX<" + MOMO_ADX_15M_MAX + " filter=" + MOMO_ADX_15M_FILTER_ENABLED + " | market mood filter=" + (MOOD_FILTER_ENABLED ? "ON (" + MOOD_BREADTH_PERCENT + "% breadth on 4H+24H + BTC 24H, BTC 4H guard " + MOOD_BTC_4H_BLOCK_PERCENT + "%)" : "OFF") + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
                 + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | leverage=" + LEVERAGE + "x | liquid list=" + USE_LIQUID_LIST
                 + " (" + COINS_TO_TRADE.length + " symbols) ===");
-        if (MOMO_V3_ENABLED) System.out.println("=== ENTRY LOGIC = MOMO V3: 1H top " + V3_TOP_N + " movers (>= " + V3_MIN_1H_CHANGE + "%, valid " + (V3_CANDIDATE_VALID_MS / HOUR_MS)
-                + "h) -> 4H EMA50/200 (sep > " + V3_4H_NEUTRAL_PCT + "%) -> 1H EMA20/50 -> 15M pullback to EMA" + (V3_DEEP_PULLBACK ? "20" : "10") + " + reclaim (body >= " + V3_MIN_BODY_PCT
-                + "%, ext <= " + V3_MAX_EXT_ATR + " ATR, range <= " + V3_MAX_RANGE_ATR + " ATR) -> max entry deviation " + V3_MAX_ENTRY_DEV_PCT + "% | the MOMO v2 line above is NOT used ===");
         System.out.println("=== Break-even + profit lock: " + (BREAKEVEN_ENABLED
                 ? "ENABLED (trigger " + BREAKEVEN_TRIGGER_PERCENT + "%, SL locked at entry +/- " + PROFIT_LOCK_PERCENT + "%)"
                 : "DISABLED") + (LIVE_TRADING_ENABLED ? "" : " — not applied in PAPER mode") + " ===");
@@ -3211,33 +2977,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 // ---- data: hourly-cached history + ONE small 5M request ----
                 Series5 s = getSeries(pair, System.currentTimeMillis());
                 if (s == null) { reject(rej, "noData"); continue; }
-                momoRecord(pair, s, System.currentTimeMillis());                       // scanner: top movers + market mood (V3: trade-log snapshot only)
-
-                if (MOMO_V3_ENABLED) {
-                    long nowV = System.currentTimeMillis();
-                    v3Record(pair, s, nowV);                                           // completed 1H change for the V3 ranking
-                    v3UpdateCandidate(pair, nowV, COINS_TO_TRADE.length);
-                    int dir = v3CandidateDir(pair, nowV);
-                    if (dir == 0) { reject(rej, "v3_noCandidate"); continue; }
-                    Series5 h1 = getHistory1h(pair, nowV);                             // only candidates need the long 1H history
-                    Eval quick = v3Evaluate(s, h1, s.c[s.n - 1], -1, nowV, dir);
-                    if (quick.signal.equals("NO TRADE")) { reject(rej, quick.code); continue; }
-                    stage2++;
-                    double[] lpv = getLastTradeInfo(pair);
-                    Eval ev = v3Evaluate(s, h1, lpv[0], (long) lpv[1], System.currentTimeMillis(), dir);
-                    if (ev.signal.equals("NO TRADE")) { reject(rej, "live_" + ev.code); if (LOG_NO_TRADE_DETAIL) logEval(pair, ev); continue; }
-                    boolean isLongV = dir > 0;
-                    String sigKeyV = pair + "|" + (isLongV ? "LONG" : "SHORT");
-                    if (isSignalRegistered(lastSignalCandle, sigKeyV, ev.candleOpen)) { reject(rej, "duplicateSignal"); continue; }   // one entry per reclaim candle
-                    String attKeyV = sigKeyV + "|" + ev.candleOpen;
-                    if (signalAttempts.size() > 5000) signalAttempts.clear();
-                    if (signalAttempts.getOrDefault(attKeyV, 0) >= MAX_SIGNAL_ATTEMPTS_PER_1H) { reject(rej, "maxAttempts"); continue; }
-                    signals++;
-                    logEval(pair, ev);
-                    signalAttempts.merge(attKeyV, 1, Integer::sum);
-                    if (handleSignal(pair, isLongV, ctxOfV3(ev, pair), active)) registerSignal(lastSignalCandle, sigKeyV, ev.candleOpen);
-                    continue;
-                }
+                momoRecord(pair, s, System.currentTimeMillis());                       // scanner: top movers + market mood
 
                 // ---- STAGE 1: momentum (15M / 1H / 4H / 24H, OR) + 15M EMA10/20 cross in that direction ----
                 long now0 = System.currentTimeMillis();
@@ -3276,8 +3016,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         }
         String[] moodDesc = new String[1];
         marketMood(System.currentTimeMillis(), COINS_TO_TRADE.length, moodDesc);
-        System.out.println("=== Market mood: " + moodDesc[0] + (MOMO_V3_ENABLED ? " (V3: not used for entries)" : MOOD_FILTER_ENABLED ? "" : " (filter OFF)") + " ===");
-        if (MOMO_V3_ENABLED) System.out.println("=== V3 active candidates: " + V3_CAND.size() + " | 1H changes recorded: " + V3_SCAN.size() + " ===");
+        System.out.println("=== Market mood: " + moodDesc[0] + (MOOD_FILTER_ENABLED ? "" : " (filter OFF)") + " ===");
         System.out.println("=== Scan complete | mode=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER") + " stage2=" + stage2
                 + " signals=" + signals + " | rejections=" + rej + (candleFailures.isEmpty() ? "" : " | candle request failures=" + candleFailures) + " ===");
         candleFailures.clear();
@@ -3300,47 +3039,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             double o = p, c = p * (1 + drift / 100.0);
             s.o[i] = o; s.c[i] = c; s.h[i] = Math.max(o, c) * 1.0008; s.l[i] = Math.min(o, c) * 0.9992; s.v[i] = 1_000_000;
             p = c;
-        }
-        return s;
-    }
-
-
-    // ---- V3 synthetic data: hourly trend (for 4H / 1H) and a 5M series whose last completed 15M candle is a pullback-reclaim ----
-    static Series5 v3Hourly(int dir, long lastClosedStart, int n) {
-        Series5 s = new Series5(n + 1);                      // + the forming hour
-        double p = 100;
-        for (int i = 0; i <= n; i++) {
-            s.t[i] = lastClosedStart - (long) (n - 1 - i) * HOUR_MS;
-            double o = p, c = p * (1 + dir * 0.0006);
-            s.o[i] = o; s.c[i] = c; s.h[i] = Math.max(o, c) * 1.002; s.l[i] = Math.min(o, c) * 0.998; s.v[i] = 1_000_000;
-            p = c;
-        }
-        return s;
-    }
-    // bodyFrac: share of the reclaim candle range that is body (0.81 = clean candle); closeUp = close above the previous close (%)
-    static Series5 v3Five(int dir, long last5Start, double dipPct, double closeUpPct) {
-        int n = 600;
-        Series5 s = new Series5(n);
-        double p = 100;
-        for (int i = 0; i < n - 3; i++) {
-            s.t[i] = last5Start - (long) (n - 1 - i) * FIVE_MIN_MS;
-            double o = p, c = p * (1 + dir * 0.0001);
-            s.o[i] = o; s.c[i] = c; s.h[i] = Math.max(o, c) * 1.0015; s.l[i] = Math.min(o, c) * 0.9985; s.v[i] = 1_000_000;
-            p = c;
-        }
-        // last three 5M candles = the signal 15M candle: open dips against the trend, then closes beyond the previous close
-        double prev = p, open = prev * (1 - dir * (dipPct - 0.05) / 100.0), ext = prev * (1 - dir * dipPct / 100.0), close = prev * (1 + dir * closeUpPct / 100.0);
-        double[] cs = {prev * (1 - dir * (dipPct - 0.10) / 100.0), prev, close};
-        double po = open;
-        for (int k = 0; k < 3; k++) {
-            int i = n - 3 + k;
-            s.t[i] = last5Start - (long) (2 - k) * FIVE_MIN_MS;
-            s.o[i] = po; s.c[i] = cs[k];
-            double hi = Math.max(po, cs[k]), lo = Math.min(po, cs[k]);
-            if (k == 0) { if (dir > 0) lo = Math.min(lo, ext); else hi = Math.max(hi, ext); }
-            if (k == 2) { if (dir > 0) hi = close * 1.0002; else lo = close * 0.9998; }
-            s.h[i] = hi; s.l[i] = lo; s.v[i] = 1_000_000;
-            po = cs[k];
         }
         return s;
     }
@@ -3466,55 +3164,6 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
         check("error body detected", isErrorResponse("{\"err_code_dcx\":\"x\"}") && isErrorResponse("") && isErrorResponse(null));
         check("normal body accepted", !isErrorResponse("{\"message\":\"success\"}"));
 
-
-        System.out.println("[Test] MOMO V3 (candidate, 4H / 1H trend, 15M pullback + reclaim)");
-        {
-            long cur15 = alignedStart(1_800_000_000_000L, FOUR_HOUR_MS, 0L) + HOUR_MS + 30 * MIN_MS;   // 15M candle start, not a 4H boundary
-            long last5 = cur15 - FIVE_MIN_MS;                                                           // last 5M candle of the signal 15M candle
-            long nowV = cur15 + 30_000L;
-            long last1h = alignedStart(nowV, HOUR_MS, 0L) - HOUR_MS;
-            Series5 h1L = v3Hourly(1, last1h, 1000), h1S = v3Hourly(-1, last1h, 1000);
-            Series5 fL = v3Five(1, last5, 0.30, 0.05), fS = v3Five(-1, last5, 0.30, 0.05);
-            double pxL = fL.c[fL.n - 1], pxS = fS.c[fS.n - 1];
-            Eval vl = v3Evaluate(fL, h1L, pxL, 1000L, nowV, 1);
-            Eval vs = v3Evaluate(fS, h1S, pxS, 1000L, nowV, -1);
-            check("V3 LONG pullback-reclaim in a 4H + 1H uptrend -> BUY (" + vl.code + " " + vl.reason + ")", "BUY".equals(vl.signal));
-            check("V3 SHORT mirror -> SELL (" + vs.code + " " + vs.reason + ")", "SELL".equals(vs.signal));
-            check("V3 signal id = start of the completed 15M reclaim candle", vl.candleOpen == cur15 - FIFTEEN_MIN_MS);
-            check("V3 LONG rejected when the 4H trend is down", "v3_4hTrend".equals(v3Evaluate(fL, h1S, pxL, 1000L, nowV, 1).code));
-            check("V3 rejected without 200 completed 4H candles", "v3_4hHistory".equals(v3Evaluate(fL, trimSeries(h1L, 500), pxL, 1000L, nowV, 1).code));
-            check("V3 rejected when the live price is > 0.30% worse than the signal close", "v3_deviation".equals(v3Evaluate(fL, h1L, pxL * 1.004, 1000L, nowV, 1).code));
-            check("V3 better live price (no chasing) still allowed", "BUY".equals(v3Evaluate(fL, h1L, pxL * 0.999, 1000L, nowV, 1).signal));
-            check("V3 no pullback to EMA10 -> rejected", "v3_noPullback".equals(v3Evaluate(v3Five(1, last5, 0.00, 0.25), h1L, pxL, 1000L, nowV, 1).code));
-            Series5 bear = v3Five(1, last5, 0.30, 0.05);
-            bear.c[bear.n - 1] = bear.o[bear.n - 3] * 0.9999;    // closes below its open -> not bullish
-            check("V3 reclaim candle must be bullish for LONG", !"BUY".equals(v3Evaluate(bear, h1L, bear.c[bear.n - 1], 1000L, nowV, 1).signal));
-            check("V3 stale price -> rejected", "stalePrice".equals(v3Evaluate(fL, h1L, pxL, ENTRY_MAX_PRICE_AGE_MS + 1000L, nowV, 1).code));
-            check("V3 direction 0 -> not a candidate", "v3_noCandidate".equals(v3Evaluate(fL, h1L, pxL, 1000L, nowV, 0).code));
-
-            // candidate ranking / validity
-            V3_SCAN.clear(); V3_CAND.clear();
-            long hs = alignedStart(nowV, HOUR_MS, 0L) - HOUR_MS;
-            for (int i = 0; i < 60; i++) V3_SCAN.put("G" + i, new double[]{1.0 + i * 0.1, hs});
-            for (int i = 0; i < 60; i++) V3_SCAN.put("L" + i, new double[]{-1.0 - i * 0.1, hs});
-            for (int i = 0; i < 10; i++) V3_SCAN.put("F" + i, new double[]{0.2, hs});
-            check("V3 top 1H gainer qualifies LONG", v3Qualify("G59", nowV, 130, null) == 1);
-            check("V3 gainer outside the top " + V3_TOP_N + " does not qualify", v3Qualify("G0", nowV, 130, null) == 0 && v3Qualify("G10", nowV, 130, null) == 1);
-            check("V3 top 1H loser qualifies SHORT", v3Qualify("L59", nowV, 130, null) == -1);
-            check("V3 move below the minimum never qualifies", v3Qualify("F0", nowV, 130, null) == 0);
-            check("V3 ranking warm-up blocks qualification", v3Qualify("G59", nowV, 1000, null) == 0);
-            v3UpdateCandidate("G59", nowV, 130);
-            check("V3 candidate active after qualifying", v3CandidateDir("G59", nowV) == 1);
-            check("V3 candidate expires " + (V3_CANDIDATE_VALID_MS / HOUR_MS) + "h after the qualifying 1H candle closed",
-                    v3CandidateDir("G59", hs + HOUR_MS + V3_CANDIDATE_VALID_MS - 1) == 1 && v3CandidateDir("G59", hs + HOUR_MS + V3_CANDIDATE_VALID_MS) == 0);
-            V3_SCAN.put("G59", new double[]{-9.0, hs}); V3_CAND.put("G59|L", nowV + HOUR_MS);
-            v3UpdateCandidate("G59", nowV, 130);
-            check("V3 a coin is never LONG and SHORT candidate together", v3CandidateDir("G59", nowV) == -1 && !V3_CAND.containsKey("G59|L"));
-            Series5 h5 = v3Five(1, last5, 0.30, 0.05);
-            double[] c1h = v3Change1h(h5, nowV);
-            check("V3 completed 1H change computed from 5M candles", c1h != null && (long) c1h[1] == hs);
-            V3_SCAN.clear(); V3_CAND.clear();
-        }
         System.out.println("\n=== SELF-TEST " + (testsFailed == 0 ? "PASSED" : "FAILED") + ": " + (testsRun - testsFailed) + "/" + testsRun + " ===");
         return testsFailed == 0;
     }
