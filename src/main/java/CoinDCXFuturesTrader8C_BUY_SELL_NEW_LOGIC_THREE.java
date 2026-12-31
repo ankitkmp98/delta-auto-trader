@@ -91,7 +91,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //     e.g. locked margin INR 5000: 3% = INR 150, 4% = 200, 5% = 250  -> the targets scale automatically as positions open/close
     //   Leveraged notional is never used as a basis. PnL is in USDT internally; INR = USDT * USDT_INR_RATE.
     // =========================================================================
-    static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = true;    // hard target: close ALL when NET portfolio profit >= target
+    static final boolean PORTFOLIO_PROFIT_TARGET_ENABLED = false;    // hard target: close ALL when NET portfolio profit >= target
     static final double  PORTFOLIO_PROFIT_TARGET_PERCENT = 20.0;     // 3.0 / 4.0 / 5.0 ...
     // (basis = current locked margin, computed live - there is no capital constant to set)
     static final long    PORTFOLIO_CHECK_INTERVAL_MS     = 5_000L;  // how often the portfolio is evaluated
@@ -151,7 +151,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Capital configuration (unchanged except leverage)
     // =========================================================================
     private static final double FIXED_MARGIN = 1000.0;   // legacy sizing: notional INR value = FIXED_MARGIN
-    private static final int    LEVERAGE     = 6;        // SL 9% x 3 = 27% of margin per stop
+    private static final int    LEVERAGE     = 3;        // SL 9% x 3 = 27% of margin per stop
     static final double  USDT_INR_RATE       = 106.0;
 
     // =========================================================================
@@ -226,7 +226,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   B5 top mover only counts as ONE point (making it REQUIRED was the worst variant in the backtest).
     // =========================================================================
     static final boolean BLOCK_ENABLED = true;
-    static final int     BLK_MIN_SCORE = 6;
+    static final int     BLK_MIN_SCORE = 7;
     static final boolean BLK_B1_ON = true,  BLK_B1_REQUIRED = false;
     static final boolean BLK_B2_ON = true,  BLK_B2_REQUIRED = false;
     static final boolean BLK_B3_ON = true,  BLK_B3_REQUIRED = false;
@@ -250,9 +250,9 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   A full side only blocks new entries of THAT side. Counts come from the exchange (LIVE) or the paper trades (PAPER).
     // =========================================================================
     static final boolean POSITION_LIMIT_ENABLED = true;
-    static final int     MAX_TOTAL_POSITIONS = 20;
-    static final int     MAX_LONG_POSITIONS  = 10;
-    static final int     MAX_SHORT_POSITIONS = 10;
+    static final int     MAX_TOTAL_POSITIONS = 10;
+    static final int     MAX_LONG_POSITIONS  = 6;
+    static final int     MAX_SHORT_POSITIONS = 4;
     static final boolean SWING_ENABLED = false;           // replaced by BLOCK_ENABLED below
     static final double  SWING_ADX_MIN = 20.0;
     static final int     SWING_ST_PERIOD = 10;
