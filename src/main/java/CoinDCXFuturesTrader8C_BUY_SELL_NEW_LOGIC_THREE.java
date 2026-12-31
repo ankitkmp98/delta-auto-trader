@@ -60,7 +60,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     // Fixed SL / TP (percent of the actual average entry price) -- initial values at entry
     // (reduced from 10 / 25)
     // =========================================================================
-    static final double  FIXED_SL_PERCENT = 5.0;    // SWING exit (6M backtest best: fixed SL 7 / TP 30)
+    static final double  FIXED_SL_PERCENT = 5.0;    // SWING exit (6M backtest: SL 5 / TP 9 / BE 3->1 / trail 5/1)
     static final double  FIXED_TP_PERCENT = 9.0;   // SWING exit
 
     // =========================================================================
@@ -1630,7 +1630,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             }
             double qty = q.qty;
 
-            System.out.println("\n==== " + pair + " — " + (isLong ? "LONG" : "SHORT") + " (MOMO: 15M/1H/4H/24H momentum + 15M EMA10/20 cross) ====");
+            System.out.println("\n==== " + pair + " — " + (isLong ? "LONG" : "SHORT") + (SWING_ENABLED ? " (SWING: 4H bias + 1H pullback/reclaim)" : MOMO_V3_ENABLED ? " (MOMO V3)" : " (MOMO: 15M/1H/4H/24H momentum + 15M EMA10/20 cross)") + " ====");
             System.out.printf("  Price=%.6f preSL=%.6f preTP=%.6f | Qty=%.6f Lev=%dx%n", currentPrice, pre.sl, pre.tp, qty, LEVERAGE);
 
             String side = isLong ? "buy" : "sell";
@@ -3233,7 +3233,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
             return;
         }
         System.out.println("=== Bot starting | MODE=" + (LIVE_TRADING_ENABLED ? "LIVE" : "PAPER (live trading disabled)")
-                + " | MOMO ENTRY: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
+                + (SWING_ENABLED ? " | ENTRY=SWING (MOMO line below NOT used)" : "") + " | MOMO ENTRY: rolling change 15M>=" + MOMO_CHANGE_15M + "% OR 1H>=" + MOMO_CHANGE_1H + "% OR 4H>=" + MOMO_CHANGE_4H + "% OR 24H>=" + MOMO_CHANGE_24H
                 + "% minimum, top " + MOMO_TOP_N + " gainers / losers per timeframe -> 15M EMA" + MOMO_EMA_FAST + "/" + MOMO_EMA_SLOW + " cross in that direction (last " + MOMO_CROSS_LOOKBACK
                 + " closed 15M candles) | 1H MACD filter=" + MOMO_MACD_1H_FILTER_ENABLED + " | 15M ADX<" + MOMO_ADX_15M_MAX + " filter=" + MOMO_ADX_15M_FILTER_ENABLED + " | market mood filter=" + (MOOD_FILTER_ENABLED ? "ON (" + MOOD_BREADTH_PERCENT + "% breadth on 4H+24H + BTC 24H, BTC 4H guard " + MOOD_BTC_4H_BLOCK_PERCENT + "%)" : "OFF") + " | LONG=" + MOMO_ENABLE_LONG + " SHORT=" + MOMO_ENABLE_SHORT
                 + " | SL=" + FIXED_SL_PERCENT + "% TP=" + FIXED_TP_PERCENT + "% | leverage=" + LEVERAGE + "x | liquid list=" + USE_LIQUID_LIST
@@ -3303,6 +3303,11 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
                 if (active.contains(pair) || paperTrades.containsKey(pair)) continue;   // no duplicate / conflicting position per symbol
                 if (System.currentTimeMillis() - lastTradeTime.getOrDefault(pair, 0L) < COOLDOWN_MS) continue;
 
+                // SWING: entries only in the first SWING_ENTRY_WINDOW_MS after a 1H close -> no data requests outside the window
+                if (SWING_ENABLED) {
+                    long nw = System.currentTimeMillis();
+                    if (nw - alignedStart(nw, HOUR_MS, HTF_ALIGN_OFFSET_MS) > SWING_ENTRY_WINDOW_MS) { reject(rej, "sw_window"); continue; }
+                }
                 // ---- data: hourly-cached history + ONE small 5M request ----
                 Series5 s = getSeries(pair, System.currentTimeMillis());
                 if (s == null) { reject(rej, "noData"); continue; }
