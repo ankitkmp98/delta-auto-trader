@@ -226,7 +226,7 @@ public class CoinDCXFuturesTrader8C_BUY_SELL_NEW_LOGIC_THREE {
     //   B5 top mover only counts as ONE point (making it REQUIRED was the worst variant in the backtest).
     // =========================================================================
     static final boolean BLOCK_ENABLED = true;
-    static final int     BLK_MIN_SCORE = 7;
+    static final int     BLK_MIN_SCORE = 6;
     static final boolean BLK_B1_ON = true,  BLK_B1_REQUIRED = false;
     static final boolean BLK_B2_ON = true,  BLK_B2_REQUIRED = false;
     static final boolean BLK_B3_ON = true,  BLK_B3_REQUIRED = false;
